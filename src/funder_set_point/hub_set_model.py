@@ -602,7 +602,7 @@ class SetMatcher:
         path = model_folder(name_or_path, include_cards=(record_texts is None))
         return cls(path, record_texts, device, **kw)
 
-    def _raw_flat_scores(self, items, batch_size=32, batch_tokens=65536) -> tuple[np.ndarray, np.ndarray, list[int]]:
+    def _raw_flat_scores(self, items, batch_size=32, batch_tokens=65536) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """Return `(z_flat, counts, offsets)` of raw fp64 logits in original item order."""
         if self.packed:
             z_flat, counts = _packed_flat_scores(self.model, self.packer, items, self.device, batch_tokens)
@@ -611,11 +611,11 @@ class SetMatcher:
         offsets = np.zeros(len(items) + 1, dtype=np.int64)
         if len(items):
             np.cumsum(counts, out=offsets[1:])
-        return z_flat, counts, offsets.tolist()
+        return z_flat, counts, offsets
 
     def _calibrated_flat_probs(
         self, items, batch_size=32, batch_tokens=65536
-    ) -> tuple[np.ndarray, np.ndarray, list[int]]:
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         z_flat, counts, offsets = self._raw_flat_scores(items, batch_size, batch_tokens)
         if len(z_flat) == 0:
             return np.empty(0, dtype=np.float64), counts, offsets
@@ -667,8 +667,9 @@ class SetMatcher:
         """Return `[(ror_id, prob), ...]` for every candidate of each item."""
         p_flat, _, offsets = self._calibrated_flat_probs(items, batch_size, batch_tokens)
         p_list = p_flat.tolist()
+        off_list = offsets.tolist()
         return [
-            list(zip(cands, p_list[offsets[i]:offsets[i + 1]]))
+            list(zip(cands, p_list[off_list[i]:off_list[i + 1]]))
             for i, (_, cands) in enumerate(items)
         ]
 
@@ -682,8 +683,8 @@ class SetMatcher:
         keep_idx = np.flatnonzero(p_flat >= t)
         if len(keep_idx) == 0:
             return out
-        off_arr = np.asarray(offsets, dtype=np.int64)
-        item_idx = np.searchsorted(off_arr[1:], keep_idx, side="right")
+        off_list = offsets.tolist()
+        item_idx = np.searchsorted(offsets[1:], keep_idx, side="right")
         for flat_pos, i, prob in zip(keep_idx.tolist(), item_idx.tolist(), p_flat[keep_idx].tolist()):
-            out[i].append((items[i][1][flat_pos - offsets[i]], prob))
+            out[i].append((items[i][1][flat_pos - off_list[i]], prob))
         return out

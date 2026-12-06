@@ -582,7 +582,7 @@ class FunderCandidateGenerator:
         def add_id(rid):
             if not rid or len(ordered) >= cap:
                 return
-            rr = resolve_ror(rid, self.active_ids, self.withdrawn)
+            rr = resolve_ror(rid, eff_active, eff_withdrawn)
             if rr and rr not in seen:
                 seen.add(rr)
                 ordered.append(rr)

@@ -822,6 +822,279 @@ class TestHubLoaderAndPublisher(unittest.TestCase):
             doc_text = f.read()
         phm.validate_readme_prose(doc_text, "docs/inference.md")
 
+    def test_shuffle_seed_parity_and_error_cleanup(self) -> None:
+        import threading
+        import time
+
+        ror_nsf = "https://ror.org/021nxhr62"
+        ror_wt = "https://ror.org/029chgv08"
+        ror_most = "https://ror.org/027s68j25"
+        extra_rors = [f"https://ror.org/09fill{i:03d}" for i in range(6)]
+        ror_rows = [
+            {
+                "ror_id": ror_nsf,
+                "status": "active",
+                "name": "National Science Foundation",
+                "acronyms": ["NSF"],
+                "labels": [],
+                "aliases": [],
+                "places": [{"city": "Alexandria", "country": "United States", "cc": "US"}],
+                "types": ["funder"],
+                "fundref_ids": ["100000001"],
+                "relations": {},
+            },
+            {
+                "ror_id": ror_wt,
+                "status": "active",
+                "name": "Wellcome Trust",
+                "acronyms": ["WT"],
+                "labels": [],
+                "aliases": [],
+                "places": [{"city": "London", "country": "United Kingdom", "cc": "GB"}],
+                "types": ["funder"],
+                "fundref_ids": ["100010269"],
+                "relations": {},
+            },
+            {
+                "ror_id": ror_most,
+                "status": "active",
+                "name": "Ministry of Science and Technology",
+                "acronyms": ["MOST"],
+                "labels": [],
+                "aliases": [],
+                "places": [{"city": "Beijing", "country": "China", "cc": "CN"}],
+                "types": ["funder"],
+                "fundref_ids": ["501100002855"],
+                "relations": {},
+            },
+        ] + [
+            {
+                "ror_id": rid,
+                "status": "active",
+                "name": f"Filler Org {i}",
+                "acronyms": [f"FO{i}"],
+                "labels": [],
+                "aliases": [],
+                "places": [],
+                "types": ["funder"],
+                "fundref_ids": [],
+                "relations": {},
+            }
+            for i, rid in enumerate(extra_rors)
+        ]
+
+        dense_pool = [ror_nsf, ror_wt, ror_most] + extra_rors
+
+        class _FakeDenseRetriever:
+            def __init__(self, *_a, **_kw):
+                pass
+
+            def search(self, queries, k):
+                return [list(dense_pool) for _ in queries]
+
+        class _FakeSetMatcher:
+            @classmethod
+            def from_pretrained(cls, *_a, **_kw):
+                return cls()
+
+            def predict(self, pairs, batch_size=32, batch_tokens=65536):
+                return [[(cands[0], 0.9)] if cands else [] for _, cands in pairs]
+
+        reproducer_inputs = [
+            "[TARGET] name: National Science Foundation ; award: DMS-123",
+            "[TARGET] name: National Science Foundation [WORK] cc: US",
+            {"id": "flat1", "text": "[TARGET] name: Wellcome Trust ; scheme: Foo"},
+            {"id": "struct_work_type_only", "name": "National Science Foundation", "work_type": "article"},
+            {
+                "id": "struct_blocked_sib",
+                "name": "National Science Foundation",
+                "siblings": [
+                    {
+                        "funder_name": "MOST",
+                        "asserted_funder_ids": [
+                            {"type": "fundref", "id": "501100004826", "asserted_by": "publisher"}
+                        ],
+                    }
+                ],
+            },
+            {
+                "id": "struct_sib_no_src",
+                "name": "National Science Foundation",
+                "siblings": [
+                    {
+                        "funder_name": "Wellcome Trust",
+                        "asserted_funder_ids": [{"type": "ror", "id": ror_wt}],
+                    }
+                ],
+            },
+        ]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            rec_dir = os.path.join(tmp, "ror_records")
+            lookups_dir = os.path.join(tmp, "lookups")
+            os.makedirs(rec_dir, exist_ok=True)
+            os.makedirs(lookups_dir, exist_ok=True)
+            with gzip.open(os.path.join(rec_dir, "records.jsonl.gz"), "wt", encoding="utf-8") as gz:
+                for row in ror_rows:
+                    gz.write(json.dumps(row) + "\n")
+            for fn in ("withdrawn.json", "fundref_to_ror.json", "isni_to_ror.json", "grid_to_ror.json"):
+                with open(os.path.join(rec_dir, fn), "w", encoding="utf-8") as f:
+                    json.dump({}, f)
+            with open(os.path.join(lookups_dir, "china_provincial_nsf_ror_review.json"), "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "nsfc_01h0zpd94_fundref_cleanup_list": [
+                            {"fundref_id": "501100004826", "remove_from_01h0zpd94": True}
+                        ]
+                    },
+                    f,
+                )
+
+            with (
+                mock.patch.object(match, "_DenseRetriever", _FakeDenseRetriever),
+                mock.patch.object(match, "SetMatcher", _FakeSetMatcher),
+            ):
+                with (
+                    match.FunderMatcher(
+                        records_dir=rec_dir,
+                        lookups_dir=lookups_dir,
+                        retriever="mock/ret",
+                        set_model="mock/set",
+                        workers=1,
+                    ) as fm1,
+                    match.FunderMatcher(
+                        records_dir=rec_dir,
+                        lookups_dir=lookups_dir,
+                        retriever="mock/ret",
+                        set_model="mock/set",
+                        workers=2,
+                    ) as fm2,
+                ):
+                    ref_cands = []
+                    for idx, item in enumerate(reproducer_inputs):
+                        for _, _, rec, fidx, mode in match._normalize_item(item, idx, fm1.blocked_fundrefs):
+                            merged, _ = fm1.cand_gen.merge_and_shuffle_candidates(
+                                rec,
+                                fidx,
+                                mode,
+                                dense_ror_ids=dense_pool,
+                                dense_k=fm1.dense_k,
+                                cap=fm1.cap,
+                                seed=fm1.seed,
+                                shuffle=True,
+                            )
+                            ref_cands.append(merged)
+
+                    self.assertEqual(fm1.candidates(reproducer_inputs), ref_cands)
+                    self.assertEqual(fm2.candidates(reproducer_inputs), ref_cands)
+
+                # BaseException (KeyboardInterrupt) during FunderMatcher.__init__ cleans up worker pool
+                class _InterruptSetMatcher:
+                    @classmethod
+                    def from_pretrained(cls, *_a, **_kw):
+                        raise KeyboardInterrupt("aborted")
+
+                with mock.patch.object(match, "SetMatcher", _InterruptSetMatcher):
+                    with self.assertRaises(KeyboardInterrupt):
+                        match.FunderMatcher(
+                            records_dir=rec_dir,
+                            lookups_dir=lookups_dir,
+                            retriever="mock/ret",
+                            set_model="mock/set",
+                            workers=2,
+                        )
+                self.assertEqual(match._FORK_CAND_GENS, {})
+
+                # Immediate abort in match.main("run") if set_model.predict raises while chunk 2 is blocked
+                bg_entered = threading.Event()
+                bg_release = threading.Event()
+                orig_solve = match.FunderMatcher._solve_lex_tasks
+
+                def _blocking_solve(self_fm, plan):
+                    bg_entered.set()
+                    bg_release.wait(timeout=10.0)
+                    return orig_solve(self_fm, plan)
+
+                class _FailingSetMatcher:
+                    @classmethod
+                    def from_pretrained(cls, *_a, **_kw):
+                        return cls()
+
+                    def predict(self, pairs, batch_size=32, batch_tokens=65536):
+                        bg_entered.wait(timeout=2.0)
+                        raise RuntimeError("CUDA OOM")
+
+                in_abort = os.path.join(tmp, "abort_in.txt")
+                out_abort = os.path.join(tmp, "abort_out.jsonl")
+                with open(in_abort, "w", encoding="utf-8") as f:
+                    f.write("National Science Foundation\nWellcome Trust\n")
+
+                try:
+                    with (
+                        mock.patch.object(match, "SetMatcher", _FailingSetMatcher),
+                        mock.patch.object(match.FunderMatcher, "_solve_lex_tasks", _blocking_solve),
+                    ):
+                        t_start = time.perf_counter()
+                        with self.assertRaisesRegex(RuntimeError, "CUDA OOM"):
+                            match.main(
+                                [
+                                    "run",
+                                    "--input",
+                                    in_abort,
+                                    "--records",
+                                    rec_dir,
+                                    "--lookups",
+                                    lookups_dir,
+                                    "--retriever",
+                                    "mock/ret",
+                                    "--set-model",
+                                    "mock/set",
+                                    "--out",
+                                    out_abort,
+                                    "--chunk-size",
+                                    "1",
+                                    "--workers",
+                                    "2",
+                                ]
+                            )
+                        elapsed = time.perf_counter() - t_start
+                        self.assertLess(elapsed, 2.0)
+                finally:
+                    bg_release.set()
+
+    def test_dense_retriever_no_cuda_autocast_on_cpu(self) -> None:
+        class _FakeOut:
+            device = types.SimpleNamespace(type="cpu")
+
+            def float(self):
+                return self
+
+        class _FakeST:
+            max_seq_length = 128
+            prompts = {"query": "query: "}
+
+            def encode(self, texts, **_kw):
+                return _FakeOut()
+
+        class _NoCudaAutocastTorch:
+            @staticmethod
+            def autocast(**_kw):
+                raise AssertionError("torch.autocast should not be entered when device is CPU")
+
+            class cuda:
+                @staticmethod
+                def is_bf16_supported():
+                    return True
+
+        ret = match._DenseRetriever.__new__(match._DenseRetriever)
+        ret.device = types.SimpleNamespace(type="cpu")
+        ret.model = _FakeST()
+        ret.batch_size = 512
+
+        with mock.patch.dict(sys.modules, {"torch": _NoCudaAutocastTorch}):
+            out = ret._encode(["hello"], "query", 384)
+        self.assertEqual(out.device.type, "cpu")
+
 
 if __name__ == "__main__":
     unittest.main()

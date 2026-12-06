@@ -34,7 +34,7 @@ uv run python -m funder_set_point.match run --input queries.jsonl \
 
 The first run encodes all 150,849 ROR card texts if `ror_vectors.pt` does not exist locally, then saves the vectors for reuse. You can also download the precomputed `ror_v2_16/ror_vectors.pt` directly from `adambuttrick/funder-set-point-retriever-e5-base`.
 
-Pass `--workers N` to `run` or `candidates` to parallelize Stage 1 CPU lexical matching across `N` worker processes. When `--workers` is greater than 1, `match` runs lexical generation concurrently with GPU dense retrieval and overlaps the next chunk's CPU preparation with Stage 2 GPU scoring.
+`match run` automatically overlaps the next chunk's CPU preparation and lexical matching with Stage 2 GPU scoring. Pass `--workers N` greater than 1 to `run` or `candidates` to enable a persistent multiprocessing lexical pool that runs concurrently with GPU dense retrieval.
 
 ### Accepted input formats
 

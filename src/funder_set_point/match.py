@@ -73,8 +73,13 @@ def _init_lex_worker(
     records_dir: str,
     lookups_dir: str | None,
     blocked_fundrefs: frozenset[str],
+    parent_sys_path: list[str] | None = None,
 ) -> None:
     global _WORKER_CAND_GEN
+    if parent_sys_path:
+        for p in reversed(parent_sys_path):
+            if p and p not in sys.path:
+                sys.path.insert(0, p)
     if fork_key is not None and fork_key in _FORK_CAND_GENS:
         _WORKER_CAND_GEN = _FORK_CAND_GENS[fork_key]
         return
@@ -435,7 +440,8 @@ class _DenseRetriever:
         self.model.max_seq_length = max_length
         prompts = getattr(self.model, "prompts", None) or {}
         use_bf16 = self.device.type == "cuda" and torch.cuda.is_bf16_supported()
-        with torch.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=use_bf16):
+        ctx = torch.autocast(device_type="cuda", dtype=torch.bfloat16) if use_bf16 else contextlib.nullcontext()
+        with ctx:
             if role in prompts:
                 v = self.model.encode(
                     texts,
@@ -541,6 +547,7 @@ class FunderMatcher:
                     self.records_dir,
                     lookups_dir,
                     self.blocked_fundrefs,
+                    None if use_fork else list(sys.path),
                 ),
             )
 
@@ -563,17 +570,20 @@ class FunderMatcher:
                 if set_model
                 else None
             )
-        except Exception:
-            self.close()
+        except BaseException:
+            self.close(terminate=True)
             raise
 
-    def close(self) -> None:
+    def close(self, terminate: bool = False) -> None:
         """Shut down the lexical worker pool, if active."""
         pool = getattr(self, "_lex_pool", None)
         if pool is not None:
             self._lex_pool = None
             try:
-                pool.close()
+                if terminate:
+                    pool.terminate()
+                else:
+                    pool.close()
                 pool.join()
             except Exception:
                 with contextlib.suppress(Exception):
@@ -587,8 +597,8 @@ class FunderMatcher:
     def __enter__(self):
         return self
 
-    def __exit__(self, *_exc) -> None:
-        self.close()
+    def __exit__(self, exc_type, *_exc) -> None:
+        self.close(terminate=exc_type is not None)
 
     def __del__(self) -> None:
         with contextlib.suppress(Exception):
@@ -681,7 +691,7 @@ class FunderMatcher:
             if item is None:
                 cands_uniq.append([])
                 continue
-            _, compact_rec, san_idx, mode, q_text, qi = item
+            _, compact_rec, san_idx, mode, _, qi = item
             d_ids = dense_hits[qi]
             lex_ids = lex_by_task[task_of_ukey[u_idx]] if lex_by_task is not None else None
             merged, _ = self.cand_gen.merge_and_shuffle_candidates(
@@ -693,7 +703,6 @@ class FunderMatcher:
                 cap=self.cap,
                 seed=self.seed,
                 shuffle=True,
-                query_text=q_text,
                 sanitized=(compact_rec, san_idx),
                 lex_ror_ids=lex_ids,
             )
@@ -920,7 +929,8 @@ def main(argv: list[str] | None = None) -> None:
                 return
             t0 = time.perf_counter()
             q_texts, cands_list = matcher._candidates_from_normalized(part)
-            with ThreadPoolExecutor(max_workers=1) as bg_exec:
+            bg_exec = ThreadPoolExecutor(max_workers=1)
+            try:
                 while True:
                     # Only CPU chunk prep and lexical generation run on bg_exec while GPU scores `part`.
                     next_future = bg_exec.submit(_fetch_and_prepare)
@@ -936,6 +946,12 @@ def main(argv: list[str] | None = None) -> None:
                     t0 = time.perf_counter()
                     part, plan, lex_by_task = prepared
                     q_texts, cands_list = matcher._finish_candidate_plan(plan, lex_by_task=lex_by_task)
+            except BaseException:
+                matcher.close(terminate=True)
+                bg_exec.shutdown(wait=False, cancel_futures=True)
+                raise
+            else:
+                bg_exec.shutdown(wait=True)
 
 
 if __name__ == "__main__":
