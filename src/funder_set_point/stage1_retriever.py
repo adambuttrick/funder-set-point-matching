@@ -1709,7 +1709,7 @@ def run_all(args: argparse.Namespace) -> None:
     train_stats_path = os.path.join(args.work_dir, "train_rows.stats.json")
     retriever_dir = os.path.join(args.work_dir, "retriever")
     candidates_dir = args.out_candidates_dir or os.path.join(args.work_dir, "candidates")
-    eval_json_path = args.out_eval_json or os.path.join(args.root_dir, "data", "splits", "stage1_retrieval_eval.json")
+    eval_json_path = args.out_eval_json or os.path.join(args.work_dir, "stage1_retrieval_eval.json")
 
     mine_args = argparse.Namespace(
         root_dir=args.root_dir,

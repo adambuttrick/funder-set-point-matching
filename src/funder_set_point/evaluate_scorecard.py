@@ -991,7 +991,8 @@ def main():
 
     t0 = time.time()
     strata_path = args.strata_metadata or os.path.join(args.root_dir, "data", "splits", "ror_strata_metadata.json.gz")
-    out_scorecard = args.out_scorecard_json or os.path.join(args.root_dir, "data", "splits", "final_evaluation_scorecard.json")
+    default_out_dir = args.out_predictions_dir or args.from_predictions_dir or "."
+    out_scorecard = args.out_scorecard_json or os.path.join(default_out_dir, "final_evaluation_scorecard.json")
 
     with gzip.open(strata_path, "rt", encoding="utf-8") as f:
         strata_meta = json.load(f)

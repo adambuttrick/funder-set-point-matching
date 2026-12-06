@@ -2662,9 +2662,9 @@ def cmd_audit_and_calibrate(args):
     fp_master_sorted = sorted(fp_suspects["master_annotated_diagnostic"], key=lambda x: x["min_gold_p"])
     fn_master_sorted = sorted(fn_suspects["master_annotated_diagnostic"], key=lambda x: -x["max_unlabeled_p"])
 
-    out_audit_json = args.out_audit_json or os.path.join(splits_dir, "oof_layer3_disagreement_audit.json")
-    out_cleaned_manifest = args.out_cleaned_manifest or os.path.join(oof_dir, "cleaned_train_focal_manifest.json")
-    out_platt_json = args.out_platt_json or os.path.join(oof_dir, "platt_params.json")
+    out_audit_json = args.out_audit_json or os.path.join(args.out_dir, "oof_layer3_disagreement_audit.json")
+    out_cleaned_manifest = args.out_cleaned_manifest or os.path.join(args.out_dir, "cleaned_train_focal_manifest.json")
+    out_platt_json = args.out_platt_json or os.path.join(args.out_dir, "platt_params.json")
 
     audit_report = {
         "generated_at_epoch": int(time.time()),
