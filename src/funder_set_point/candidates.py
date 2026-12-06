@@ -1,0 +1,695 @@
+"""Stage 1 multi-signal ROR v2.16 candidate generator for annotation and retrieval merging.
+
+Adapts the MIT-licensed numpy IDF + prefix-screened lexical & acronym index from
+`ror-set-point-matching` (`src/ror_set_point/inference/lexical.py`, Copyright (c) 2026 OurResearch)
+and augments it with funder-specific candidate signals:
+  1. IDF-weighted lexical name/label/alias window search over [TARGET] (and [STATEMENT] spans).
+  2. Case-sensitive + short-query case-folded acronym lookup, prioritized by [WORK]/[SIBLINGS] country and ROR funder/government type.
+  3. Homonym & variant table lookup (`ambiguous_funder_names_ror.json`).
+  4. Funding scheme & award-prefix lookup (`scheme_to_ror_candidates.json`, `nih_ic_to_ror.json`, `ukri_council_to_ror.json`).
+  5. Upstream identifier hints (`fundref_to_ror.json`, `isni_to_ror.json`, `grid_to_ror.json`, plus Zhejiang `501100004731 -> 04aqat463` and Huizhou `501100006410 -> 03q3s7962` overrides).
+  6. ROR relation expansion (`parent` and `child` of top hits) so hierarchical strings (`"NIEHS, NIH"`, `"HHS | NIH | NCI"`) always have every named level in the candidate pool.
+"""
+import gzip
+import hashlib
+import json
+import math
+import os
+import re
+import unicodedata
+from collections import defaultdict
+
+import numpy as np
+
+from funder_set_point.records import (
+    default_root_dir,
+    normalize_fundref,
+    resolve_lookup_path,
+    resolve_ror,
+)
+
+FUNDREF_OVERRIDES = {
+    "501100004731": ["https://ror.org/04aqat463"],  # Zhejiang Provincial Natural Science Foundation
+    "501100006410": ["https://ror.org/03q3s7962"],  # Huizhou University
+}
+
+NIH_GRANT_IC_RE = re.compile(
+    r"\b(?:\d[A-Z]\d{2}|[A-Z]\d{2}|[A-Z]{2}\d)[\s\-]*([A-Z]{2})\s*\d{5,6}\b"
+)
+UKRI_GRANT_RE = re.compile(r"\b(MR|EP|BB|NE|ES|AH|ST)/[A-Z0-9]+", re.I)
+
+_UOX_STOPWORDS = frozenset({
+    "of", "the", "and", "for", "in", "at", "de", "d", "du", "des",
+    "di", "degli", "studi", "da", "do", "dos", "und",
+})
+_UOX_PATTERNS = (
+    (re.compile(r"^university\s+of\s+(.+)$", re.I), "o"),
+    (re.compile(r"^universite\s+(?:de\s+|d['’]\s*|du\s+|des\s+)(.+)$", re.I), "d"),
+    (re.compile(r"^universidad\s+(?:de\s+|del\s+)(.+)$", re.I), "d"),
+    (re.compile(r"^universidade\s+(?:de\s+|da\s+|do\s+|dos\s+)(.+)$", re.I), "d"),
+    (re.compile(r"^universita\s+(?:degli\s+studi\s+di\s+|di\s+)(.+)$", re.I), "d"),
+    (re.compile(r"^universitat\s+(.+)$", re.I), ""),
+)
+_GENERIC_VENUE_TOKENS = frozenset({
+    "zenodo", "figshare", "dryad", "dataverse", "mendeley", "crossref", "datacite",
+    "journal", "data", "repo", "repository", "university", "press",
+})
+
+
+def _strip_accents(s: str) -> str:
+    return "".join(c for c in unicodedata.normalize("NFKD", str(s)) if not unicodedata.combining(c))
+
+
+class Tokenizer:
+    """Folded, lowercased words with funder/affiliation abbreviation expansion and CJK character bigrams."""
+
+    def __init__(self):
+        self.abbr = {
+            "univ": "university", "universidad": "university", "universidade": "university",
+            "universite": "university", "universita": "university", "universitat": "university",
+            "universitaet": "university", "universiteit": "university", "uniwersytet": "university",
+            "inst": "institute", "institut": "institute", "instituto": "institute", "istituto": "institute",
+            "dept": "department", "dep": "department", "depto": "department",
+            "hosp": "hospital", "hop": "hospital", "hopital": "hospital",
+            "natl": "national", "nat": "national", "nacional": "national", "nationale": "national",
+            "nazionale": "national",
+            "sci": "science", "sciences": "science", "technol": "technology", "tech": "technology",
+            "lab": "laboratory", "labs": "laboratory", "laboratories": "laboratory",
+            "ctr": "center", "cent": "center", "centre": "center", "centro": "center", "zentrum": "center",
+            "res": "research", "med": "medical", "coll": "college", "sch": "school", "acad": "academy",
+            "fac": "faculty", "engn": "engineering", "eng": "engineering", "agr": "agricultural",
+            "fdn": "foundation", "found": "foundation", "fnd": "foundation", "stiftung": "foundation",
+            "fondation": "foundation", "fundacion": "foundation", "fundacao": "foundation",
+            "min": "ministry", "minist": "ministry", "ministerio": "ministry", "ministere": "ministry",
+            "fed": "federal", "govt": "government", "gov": "government", "intl": "international",
+            "int": "international", "assoc": "association", "soc": "society", "corp": "corporation",
+            "comm": "commission", "counc": "council", "admin": "administration", "auth": "authority",
+            "muni": "municipal", "municipality": "municipal",
+            "labour": "labor", "programme": "program", "organisation": "organization", "defence": "defense",
+            "st": "saint", "ste": "saint", "mt": "mount", "&": "and", "und": "and", "et": "and", "y": "and",
+        }
+        self.stop = {
+            "of", "the", "and", "de", "la", "le", "les", "des", "du", "di", "del", "della", "der", "die",
+            "das", "fur", "for", "in", "at", "da", "do", "dos", "e", "i", "a", "an", "en", "van", "von",
+            "by", "with", "under", "from", "to", "on",
+        }
+        self.cjk = re.compile(r"[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]")
+        self.fold_table = str.maketrans({
+            "ı": "i", "ł": "l", "Ł": "L", "ø": "o", "Ø": "O", "đ": "d", "Đ": "D",
+            "ß": "ss", "æ": "ae", "œ": "oe", "\u2019": "", "'": "", "`": "",
+        })
+
+    def fold(self, s):
+        s = unicodedata.normalize("NFKD", str(s).translate(self.fold_table))
+        return "".join(c for c in s if not unicodedata.combining(c))
+
+    def tokens(self, s):
+        s = self.fold(s).lower().replace("&", " and ")
+        merged = []
+        for w in re.findall(r"[^\W_]+", s):
+            if len(w) == 1 and not self.cjk.search(w) and merged and merged[-1][1]:
+                merged[-1] = (merged[-1][0] + w, True)
+            else:
+                merged.append((w, len(w) == 1 and not self.cjk.search(w)))
+        out = []
+        for w, _ in merged:
+            if self.cjk.search(w):
+                chars = list(w)
+                out += [x + y for x, y in zip(chars, chars[1:])] or chars
+                continue
+            w = self.abbr.get(w, w)
+            if w in self.stop:
+                continue
+            if len(w) > 4 and w.endswith("s") and not w.endswith(("ss", "us", "is")):
+                w = w[:-1]
+            out.append(w)
+        return out
+
+
+def segments(s):
+    s_str = str(s)
+    parts = [p for p in re.split(r"[;,\n|∣/]|\s-\s", s_str) if p.strip()]
+    wins = [s_str] + parts + [parts[i] + " " + parts[i + 1] for i in range(len(parts) - 1)]
+    sub_of = [p.strip() for p in re.split(r"\band\b|\bof\s+the\b|\bof\b", s_str, flags=re.I) if len(p.strip()) >= 4]
+    wins += sub_of + [sub_of[i] + " of " + sub_of[i + 1] for i in range(len(sub_of) - 1)]
+    return list(dict.fromkeys(w for w in wins if w.strip())) or [s_str]
+
+
+def _ranges(start, length):
+    end = np.cumsum(length)
+    return np.arange(end[-1] if len(end) else 0) + np.repeat(start - (end - length), length)
+
+
+class FunderCandidateGenerator:
+    """High-recall Stage 1 candidate generator over all ROR v2.16 records."""
+
+    def __init__(
+        self,
+        root_dir: str | None = None,
+        records_dir: str | None = None,
+        lookups_dir: str | None = None,
+    ):
+        self.root_dir = root_dir or default_root_dir()
+        self.ror_dir = records_dir or os.path.join(self.root_dir, "data", "ror_records")
+        self.lookups_dir = lookups_dir
+        self.tok = Tokenizer()
+
+        with open(os.path.join(self.ror_dir, "withdrawn.json"), encoding="utf-8") as f:
+            self.withdrawn = json.load(f)
+        with open(os.path.join(self.ror_dir, "fundref_to_ror.json"), encoding="utf-8") as f:
+            self.fundref_to_ror = json.load(f)
+        with open(os.path.join(self.ror_dir, "isni_to_ror.json"), encoding="utf-8") as f:
+            self.isni_to_ror = json.load(f)
+        with open(os.path.join(self.ror_dir, "grid_to_ror.json"), encoding="utf-8") as f:
+            self.grid_to_ror = json.load(f)
+
+        self.records = []
+        self.ror_by_id = {}
+        self.idx_by_id = {}
+        self.places = []
+        self.cc_of = []
+        self.is_funder_or_gov = []
+        self.is_edu_or_funder = []
+        self.name_alpha_tokens = []
+        self.variants = []
+        self.acr = defaultdict(set)
+        self.acr_lower = defaultdict(set)
+        self.exact_norm = defaultdict(list)
+        synth_uox_lower: dict[str, list[str]] = defaultdict(list)
+        seen_uox_pairs: set[tuple[str, str]] = set()
+        vocab = {}
+
+        with gzip.open(os.path.join(self.ror_dir, "records.jsonl.gz"), "rt", encoding="utf-8") as f:
+            for n, line in enumerate(f):
+                r = json.loads(line)
+                rid = r["ror_id"]
+                self.records.append(r)
+                self.ror_by_id[rid] = r
+                self.idx_by_id[rid] = n
+                place_vals = tuple(
+                    dict.fromkeys(
+                        self.tok.fold(p).lower()
+                        for x in (r.get("places") or [])
+                        for p in (x.get("city"), x.get("region"), x.get("country"))
+                        if p
+                    )
+                )
+                self.places.append(place_vals)
+                self.cc_of.append(
+                    frozenset((x.get("cc") or "").upper() for x in (r.get("places") or []) if x.get("cc"))
+                )
+                rtypes = {str(t).lower() for t in (r.get("types") or [])}
+                self.is_funder_or_gov.append(bool(rtypes & {"funder", "government"}))
+                self.is_edu_or_funder.append(bool(rtypes & {"education", "funder"}))
+
+                names = list(
+                    dict.fromkeys([r["name"]] + [x["v"] for x in (r.get("labels") or [])] + list(r.get("aliases") or []))
+                )
+                alpha_toks = set()
+                for pv in place_vals:
+                    alpha_toks.update(re.findall(r"[a-z]{4,}", pv))
+                for v in names:
+                    clean_v = re.sub(r"\s*\([^)]*\)", "", str(v)).strip()
+                    folded_v = self.tok.fold(clean_v).lower()
+                    alpha_toks.update(re.findall(r"[a-z]{4,}", folded_v))
+                    stripped_v = _strip_accents(clean_v)
+                    for pat, conn in _UOX_PATTERNS:
+                        m = pat.match(stripped_v)
+                        if not m:
+                            continue
+                        tail = _strip_accents(m.group(1)).lower()
+                        tail_toks = [w for w in re.findall(r"[a-z]+", tail) if w not in _UOX_STOPWORDS]
+                        if not tail_toks:
+                            continue
+                        init = "".join(w[0] for w in tail_toks)
+                        cands = [f"u{init}"]
+                        if conn:
+                            cands.append(f"u{conn}{init}")
+                        for code in cands:
+                            if 2 <= len(code) <= 6 and (code, rid) not in seen_uox_pairs:
+                                seen_uox_pairs.add((code, rid))
+                                synth_uox_lower[code].append(rid)
+                self.name_alpha_tokens.append(frozenset(alpha_toks))
+
+                for v in names + [re.sub(r"\s*\([^)]*\)", "", v) for v in names if "(" in v]:
+                    nv = " ".join(re.findall(r"[^\W_]+", self.tok.fold(v).lower()))
+                    if nv and n not in self.exact_norm[nv]:
+                        self.exact_norm[nv].append(n)
+                    t = tuple(dict.fromkeys(self.tok.tokens(v)))
+                    if t:
+                        self.variants.append((n, t))
+                        for w in t:
+                            vocab.setdefault(w, len(vocab))
+                for x in set(r.get("acronyms") or []):
+                    if len(x) >= 2:
+                        self.acr[x].add(n)
+                        self.acr_lower[x.lower()].add(n)
+
+        self.synth_uox_lower: dict[str, list[str]] = dict(synth_uox_lower)
+        self.active_ids = set(self.ror_by_id)
+        self._build_screen_arrays(vocab)
+        self._load_funder_tables()
+
+    def _build_screen_arrays(self, vocab):
+        n = len(self.variants)
+        tok = np.fromiter((vocab[w] for _, t in self.variants for w in t), np.int64)
+        length = np.fromiter((len(t) for _, t in self.variants), np.int64, n)
+        start = np.cumsum(length) - length
+        df = np.bincount(tok, minlength=len(vocab))
+        self.idf = {w: math.log(n / int(d)) for w, d in zip(vocab, df)}
+        idf = np.fromiter(self.idf.values(), float, len(vocab))
+        var = np.repeat(np.arange(n), length)
+        w = idf[tok]
+        tot = np.bincount(var, weights=w, minlength=n)
+        cut = np.maximum(4.2, tot / 2) - 1e-6
+        o = np.lexsort((-w, var))
+        rank = np.arange(len(o)) - start[var]
+        rest, done = np.empty(len(o)), np.zeros(n)
+        for r in range(int(length.max(initial=0))):
+            at = np.flatnonzero(rank == r)
+            v = var[at]
+            rest[at] = tot[v] - done[v]
+            done[v] += w[o[at]]
+        pre = rest >= cut[var]
+        pt, pv = tok[o][pre], var[pre]
+        self.vocab = vocab
+        self.pre_var = pv[np.argsort(pt, kind="stable")].astype(np.int32)
+        self.pre_start = np.concatenate([[0], np.cumsum(np.bincount(pt, minlength=len(vocab)))])
+        self.var_tok, self.var_start, self.var_len = tok.astype(np.int32), start, length
+        self.df, self.idf_of, self.cut = df, idf, cut
+
+    def _lookup_path(self, filename: str, legacy_subdir: str) -> str:
+        return resolve_lookup_path(
+            self.root_dir,
+            filename,
+            legacy_subdir=legacy_subdir,
+            lookups_dir=self.lookups_dir,
+            records_dir=self.ror_dir,
+        )
+
+    def _load_funder_tables(self):
+        self.variant_to_rors = defaultdict(list)
+        amb_p = self._lookup_path("ambiguous_funder_names_ror.json", "openalex_graph")
+        if os.path.exists(amb_p):
+            with open(amb_p, encoding="utf-8") as f:
+                amb = json.load(f)
+            for name, info in (amb.get("ambiguous_names") or {}).items():
+                nv = " ".join(re.findall(r"[^\W_]+", self.tok.fold(name).lower()))
+                for ror in info.get("distinct_ror_ids") or []:
+                    rr = resolve_ror(ror, self.active_ids, self.withdrawn)
+                    if rr and rr not in self.variant_to_rors[nv]:
+                        self.variant_to_rors[nv].append(rr)
+
+        oa_f_p = os.path.join(self.ror_dir, "openalex_funder_to_ror.json")
+        if os.path.exists(oa_f_p):
+            with open(oa_f_p, encoding="utf-8") as f:
+                oa_f = json.load(f)
+            for info in oa_f.values():
+                if not isinstance(info, dict):
+                    continue
+                rr = resolve_ror(info.get("ror_id"), self.active_ids, self.withdrawn)
+                nm = info.get("name")
+                if rr and nm:
+                    nv = " ".join(re.findall(r"[^\W_]+", self.tok.fold(nm).lower()))
+                    if nv and rr not in self.variant_to_rors[nv]:
+                        self.variant_to_rors[nv].append(rr)
+                    if len(nm) <= 12 and re.match(r"^[A-Za-z0-9\-]+$", nm):
+                        n_idx = self.idx_by_id.get(rr)
+                        if n_idx is not None:
+                            self.acr[nm].add(n_idx)
+                            self.acr_lower[nm.lower()].add(n_idx)
+
+        self.scheme_to_rors = defaultdict(list)
+        sch_p = self._lookup_path("scheme_to_ror_candidates.json", "openalex_graph")
+        if os.path.exists(sch_p):
+            with open(sch_p, encoding="utf-8") as f:
+                sch = json.load(f)
+            entries = sch.get("schemes") if isinstance(sch, dict) else sch
+            if isinstance(entries, dict):
+                iterable = entries.items()
+            elif isinstance(entries, list):
+                iterable = ((x.get("scheme") or x.get("name"), x) for x in entries if isinstance(x, dict))
+            else:
+                iterable = ()
+            for k, v in iterable:
+                if not k:
+                    continue
+                nk = " ".join(re.findall(r"[^\W_]+", self.tok.fold(k).lower()))
+                cands = v.get("ror_ids") or v.get("candidates") or [] if isinstance(v, dict) else v
+                for c in cands[:6]:
+                    rid = c.get("ror_id") if isinstance(c, dict) else c
+                    rr = resolve_ror(rid, self.active_ids, self.withdrawn)
+                    if rr and rr not in self.scheme_to_rors[nk]:
+                        self.scheme_to_rors[nk].append(rr)
+
+        self.nih_ic_to_ror = {}
+        nih_p = self._lookup_path("nih_ic_to_ror.json", "direct_funders")
+        if os.path.exists(nih_p):
+            with open(nih_p, encoding="utf-8") as f:
+                nih_d = json.load(f)
+            items = nih_d.get("mappings") or nih_d.get("ics") or nih_d
+            if isinstance(items, dict):
+                for k, v in items.items():
+                    rid = v.get("ror_id") if isinstance(v, dict) else v
+                    rr = resolve_ror(rid, self.active_ids, self.withdrawn)
+                    if rr:
+                        self.nih_ic_to_ror[k.upper()] = rr
+            elif isinstance(items, list):
+                for v in items:
+                    if isinstance(v, dict):
+                        rr = resolve_ror(v.get("ror_id"), self.active_ids, self.withdrawn)
+                        for k in (v.get("ic_code"), v.get("acronym"), v.get("two_letter_code")):
+                            if k and rr:
+                                self.nih_ic_to_ror[str(k).upper()] = rr
+
+        self.ukri_prefix_to_ror = {}
+        ukri_p = self._lookup_path("ukri_council_to_ror.json", "direct_funders")
+        if os.path.exists(ukri_p):
+            with open(ukri_p, encoding="utf-8") as f:
+                ukri_d = json.load(f)
+            items = ukri_d.get("councils") or ukri_d
+            if isinstance(items, dict):
+                for k, v in items.items():
+                    rid = v.get("ror_id") if isinstance(v, dict) else v
+                    rr = resolve_ror(rid, self.active_ids, self.withdrawn)
+                    if rr:
+                        self.ukri_prefix_to_ror[k.upper()] = rr
+            elif isinstance(items, list):
+                for v in items:
+                    if isinstance(v, dict):
+                        rr = resolve_ror(v.get("ror_id"), self.active_ids, self.withdrawn)
+                        for k in (v.get("acronym"), v.get("grant_prefix")) + tuple(v.get("grant_prefixes") or []):
+                            if k and rr:
+                                self.ukri_prefix_to_ror[str(k).upper().rstrip("/")] = rr
+
+    def _screen(self, wins, gather_df=25000):
+        ids = [[self.vocab[w] for w in T if w in self.vocab] for T in wins]
+        u = np.fromiter((x for i in ids for x in i), np.int64)
+        if not len(u):
+            return {}
+        j = np.repeat(np.arange(len(ids)), [len(i) for i in ids])
+        num = self.pre_start[u + 1] - self.pre_start[u]
+        v = self.pre_var[_ranges(self.pre_start[u], num)]
+        if not len(v):
+            return {}
+        win = np.repeat(j, num)
+        length = self.var_len[v]
+        tok = self.var_tok[_ranges(self.var_start[v], length)]
+        pair = np.repeat(np.arange(len(v)), length)
+        keys = np.sort(j * len(self.vocab) + u)
+        key = win[pair] * len(self.vocab) + tok
+        hit = keys[np.minimum(np.searchsorted(keys, key), len(keys) - 1)] == key
+        p, t = pair[hit], tok[hit]
+        got = np.bincount(p, weights=self.idf_of[t], minlength=len(v))
+        gathered = np.bincount(p, weights=self.df[t] <= gather_df, minlength=len(v)) > 0
+        keep = gathered & (got >= self.cut[v])
+        return dict.fromkeys(zip(win[keep].tolist(), v[keep].tolist()))
+
+    def _tie(self, s, n):
+        return hashlib.blake2b(f"{s}\0{self.records[n]['ror_id']}".encode(), digest_size=8).digest()
+
+    def search_text(self, s, context_ccs=frozenset(), k=32):
+        """Search free text `s` with IDF lexical + exact + acronym matching, returning up to `k` ROR IDs."""
+        if not s or not str(s).strip():
+            return []
+        s = str(s).strip()
+        scores = defaultdict(float)
+
+        low = self.tok.fold(s).lower()
+
+        for seg in segments(s):
+            nv = " ".join(re.findall(r"[^\W_]+", self.tok.fold(seg).lower()))
+            if not nv:
+                continue
+            ex_ns = self.exact_norm.get(nv)
+            if ex_ns:
+                ranked_ex = sorted(
+                    ex_ns,
+                    key=lambda n: (
+                        -int(any(p in low for p in self.places[n])),
+                        -int(bool(self.cc_of[n] & context_ccs)),
+                        -int(self.is_funder_or_gov[n]),
+                        self._tie(s, n),
+                    ),
+                )
+                for n in ranked_ex[:16]:
+                    place_hit = any(p in low for p in self.places[n]) or bool(self.cc_of[n] & context_ccs)
+                    bonus = 0.25 * place_hit + 0.12 * self.is_funder_or_gov[n]
+                    scores[n] = max(scores[n], 1.35 + bonus)
+            for rid in self.variant_to_rors.get(nv, ())[:16]:
+                n = self.idx_by_id.get(rid)
+                if n is not None:
+                    place_hit = any(p in low for p in self.places[n]) or bool(self.cc_of[n] & context_ccs)
+                    bonus = 0.25 * place_hit + 0.12 * self.is_funder_or_gov[n]
+                    scores[n] = max(scores[n], 1.30 + bonus)
+            for rid in self.scheme_to_rors.get(nv, ())[:8]:
+                n = self.idx_by_id.get(rid)
+                if n is not None:
+                    scores[n] = max(scores[n], 0.95)
+
+        wins = [set(self.tok.tokens(win)) for win in segments(s)]
+        for j, vi in self._screen(wins):
+            T = wins[j]
+            n, t = self.variants[vi]
+            tot = sum(self.idf.get(w, 0) for w in t)
+            if tot <= 0:
+                continue
+            got = sum(self.idf.get(w, 0) for w in t if w in T)
+            if got < 4.2:
+                continue
+            cov = got / tot + 0.25 * (got >= tot - 1e-9)
+            if cov >= 0.5:
+                place_hit = any(p in low for p in self.places[n]) or bool(self.cc_of[n] & context_ccs)
+                sc = cov + 0.15 * place_hit + 0.08 * self.is_funder_or_gov[n]
+                if sc > scores[n]:
+                    scores[n] = sc
+
+        raw_toks = set(re.findall(r"[A-Za-z][A-Za-z0-9&\-]{1,11}", s))
+        raw_toks |= {p for t in list(raw_toks) if "-" in t for p in t.split("-") if len(p) >= 2}
+        raw_toks |= {d.replace(".", "") for d in re.findall(r"\b(?:[A-Z]\.){2,8}", s)}
+        short_input = len(s.split()) <= 5
+
+        for w in raw_toks:
+            cand_ns = set()
+            if w in self.acr and any(c.isupper() for c in w):
+                cand_ns |= self.acr[w]
+            elif short_input and len(w) >= 3 and w.lower() in self.acr_lower:
+                cand_ns |= self.acr_lower[w.lower()]
+            if not cand_ns:
+                continue
+            ranked_acr = sorted(
+                cand_ns,
+                key=lambda n: (
+                    -int(bool(self.cc_of[n] & context_ccs)),
+                    -int(any(p in low for p in self.places[n])),
+                    -int(self.is_funder_or_gov[n]),
+                    self._tie(s, n),
+                ),
+            )
+            for rank_i, n in enumerate(ranked_acr[:14]):
+                base = 0.88 if rank_i < 4 else 0.62
+                sc = base + 0.15 * bool(self.cc_of[n] & context_ccs) + 0.10 * self.is_funder_or_gov[n]
+                if sc > scores[n]:
+                    scores[n] = sc
+
+        ranked = sorted(((-sc, self._tie(s, n), n) for n, sc in scores.items()))
+        return [self.records[n]["ror_id"] for _, _, n in ranked[:k]]
+
+    def _context_countries(self, record):
+        ccs = set()
+        wc = record.get("work_context") or {}
+        for cc in wc.get("affiliation_countries") or []:
+            if cc:
+                ccs.add(str(cc).upper())
+        for aror in wc.get("affiliation_rors") or []:
+            n = self.idx_by_id.get(aror)
+            if n is not None:
+                ccs |= self.cc_of[n]
+        for sib in record.get("assertions") or []:
+            for aid in sib.get("asserted_funder_ids") or []:
+                for rr in self._resolve_asserted_id(aid):
+                    n = self.idx_by_id.get(rr)
+                    if n is not None:
+                        ccs |= self.cc_of[n]
+        return frozenset(ccs)
+
+    def _resolve_asserted_id(self, aid):
+        t = (aid.get("type") or "").lower()
+        val = (aid.get("id") or "").strip()
+        if not val:
+            return []
+        if t == "ror" or "ror.org/" in val.lower():
+            rr = resolve_ror(val, self.active_ids, self.withdrawn)
+            return [rr] if rr else []
+        if t in ("fundref", "doi") or "10.13039/" in val.lower():
+            nf = normalize_fundref(val)
+            if nf in FUNDREF_OVERRIDES:
+                return list(FUNDREF_OVERRIDES[nf])
+            return [
+                rr
+                for r in self.fundref_to_ror.get(nf or "", ())
+                if (rr := resolve_ror(r, self.active_ids, self.withdrawn))
+            ]
+        if t == "isni":
+            clean = re.sub(r"[^0-9Xx]", "", val).upper()
+            return [
+                rr
+                for r in self.isni_to_ror.get(clean, ())
+                if (rr := resolve_ror(r, self.active_ids, self.withdrawn))
+            ]
+        if t == "grid":
+            return [
+                rr
+                for r in self.grid_to_ror.get(val, ())
+                if (rr := resolve_ror(r, self.active_ids, self.withdrawn))
+            ]
+        return []
+
+    def generate_candidates(self, record, focal_idx, cap=48, include_existing_label_hints=True):
+        """Return up to `cap` candidate ROR v2.16 record dicts for `(record, focal_idx)`."""
+        assertions = record.get("assertions") or []
+        focal = assertions[focal_idx]
+        ccs = self._context_countries(record)
+        ordered = []
+        seen = set()
+
+        def add_id(rid):
+            if not rid or len(ordered) >= cap:
+                return
+            rr = resolve_ror(rid, self.active_ids, self.withdrawn)
+            if rr and rr not in seen:
+                seen.add(rr)
+                ordered.append(rr)
+
+        t_parts = [focal.get("funder_name") or ""]
+        t_parts.extend(focal.get("funding_scheme") or [])
+        t_parts.extend(focal.get("award_title") or [])
+        target_str = " ; ".join(p for p in t_parts if p and str(p).strip())
+
+        wc = record.get("work_context") or {}
+        venue_str = str(wc.get("venue") or "")
+        venue_tokens = list(
+            dict.fromkeys(
+                t
+                for t in re.findall(r"[a-z]{4,}", self.tok.fold(venue_str).lower())
+                if t not in _GENERIC_VENUE_TOKENS
+            )
+        )
+        affil_tokens = {
+            t
+            for s in (wc.get("affiliation_strings") or [])
+            for t in re.findall(r"[a-z]{4,}", self.tok.fold(str(s)).lower())
+            if t not in _GENERIC_VENUE_TOKENS
+        }
+        ctx_name_tokens = set(venue_tokens) | affil_tokens
+
+        primary_hits = self.search_text(target_str, context_ccs=ccs, k=34) if target_str else []
+        for rid in primary_hits[:28]:
+            add_id(rid)
+
+        fname = focal.get("funder_name") or ""
+        if any(sep in fname for sep in ("|", "∣", "/", ";", " and ", " & ", ",")):
+            subparts = [p.strip() for p in re.split(r"\||∣|/|;|,|\band\b|&", fname, flags=re.I) if len(p.strip()) >= 2]
+            for sp in subparts[:6]:
+                for rid in self.search_text(sp, context_ccs=ccs, k=6):
+                    add_id(rid)
+
+        if target_str and (ccs or ctx_name_tokens) and len(ordered) < cap:
+            folded_target = self.tok.fold(target_str)
+            short_toks = list(
+                dict.fromkeys(
+                    t.lower()
+                    for t in (
+                        re.findall(r"\b[A-Za-z]{2,6}\b", folded_target)
+                        + [d.replace(".", "") for d in re.findall(r"\b(?:[A-Za-z]\.){2,6}", str(target_str))]
+                    )
+                    if 2 <= len(t) <= 6
+                )
+            )
+            uox_matches: list[tuple[int, int, int, bytes, str]] = []
+            for stok in short_toks:
+                for rid in self.synth_uox_lower.get(stok, ()):
+                    if rid in seen:
+                        continue
+                    n = self.idx_by_id.get(rid)
+                    if n is None:
+                        continue
+                    cc_hit = bool(self.cc_of[n] & ccs)
+                    tok_hit = bool(self.name_alpha_tokens[n] & ctx_name_tokens)
+                    if cc_hit or tok_hit:
+                        uox_matches.append((
+                            -int(tok_hit),
+                            -int(cc_hit),
+                            -int(self.is_funder_or_gov[n]),
+                            self._tie(target_str, n),
+                            rid,
+                        ))
+            uox_matches.sort()
+            for _, _, _, _, rid in uox_matches:
+                if len(ordered) >= cap:
+                    break
+                add_id(rid)
+
+        for m in re.findall(r"10\.13039/[A-Za-z0-9._-]+", target_str):
+            for rr in self._resolve_asserted_id({"type": "fundref", "id": m}):
+                add_id(rr)
+        for m in re.findall(r"ror\.org/[0-9a-z]{9}", target_str, flags=re.I):
+            add_id("https://" + m.lower())
+
+        for aw in focal.get("award_ids") or []:
+            aws = str(aw)
+            m_nih = NIH_GRANT_IC_RE.search(aws)
+            if m_nih:
+                add_id("https://ror.org/01cwqze88")
+                ic = m_nih.group(1).upper()
+                if ic in self.nih_ic_to_ror:
+                    add_id(self.nih_ic_to_ror[ic])
+            m_ukri = UKRI_GRANT_RE.search(aws)
+            if m_ukri:
+                add_id("https://ror.org/001aqnf71")
+                pref = m_ukri.group(1).upper()
+                for k, rr in self.ukri_prefix_to_ror.items():
+                    if k.startswith(pref):
+                        add_id(rr)
+
+        for aid in focal.get("asserted_funder_ids") or []:
+            for rr in self._resolve_asserted_id(aid):
+                add_id(rr)
+        if include_existing_label_hints:
+            lbl = focal.get("ror_labels") or {}
+            for field in ("named_ror_ids", "award_funder_ror_ids"):
+                for r in lbl.get(field) or []:
+                    add_id(r)
+
+        seed_for_rels = list(ordered[:12])
+        for rid in seed_for_rels:
+            rrow = self.ror_by_id.get(rid)
+            if not rrow:
+                continue
+            rels = rrow.get("relations") or {}
+            for p_item in (rels.get("parent") or [])[:4]:
+                add_id(p_item["id"])
+            if len(ordered) < cap - 6:
+                for c_item in (rels.get("child") or [])[:2]:
+                    if c_item["name"].lower() in target_str.lower():
+                        add_id(c_item["id"])
+
+        for rid in primary_hits[28:]:
+            add_id(rid)
+        stmt = record.get("funding_statement")
+        if stmt and len(ordered) < cap:
+            for rid in self.search_text(stmt[:1200], context_ccs=ccs, k=10):
+                add_id(rid)
+        if venue_tokens and len(ordered) < cap:
+            venue_queries = ([" ".join(venue_tokens[:4])] if len(venue_tokens) > 1 else []) + venue_tokens[:4]
+            for vq in venue_queries:
+                if len(ordered) >= cap:
+                    break
+                for rid in self.search_text(vq, context_ccs=ccs, k=10):
+                    if len(ordered) >= cap:
+                        break
+                    n = self.idx_by_id.get(rid)
+                    if n is not None and self.is_edu_or_funder[n]:
+                        add_id(rid)
+
+        return [self.ror_by_id[rid] for rid in ordered[:cap]]
