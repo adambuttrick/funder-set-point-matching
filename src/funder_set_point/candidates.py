@@ -295,10 +295,16 @@ class FunderCandidateGenerator:
                 amb = json.load(f)
             for name, info in (amb.get("ambiguous_names") or {}).items():
                 nv = " ".join(re.findall(r"[^\W_]+", self.tok.fold(name).lower()))
+                is_short_acr = 2 <= len(name) <= 12 and bool(re.match(r"^[A-Za-z0-9\-]+$", name))
                 for ror in info.get("distinct_ror_ids") or []:
                     rr = resolve_ror(ror, self.active_ids, self.withdrawn)
                     if rr and rr not in self.variant_to_rors[nv]:
                         self.variant_to_rors[nv].append(rr)
+                    if rr and is_short_acr:
+                        n_idx = self.idx_by_id.get(rr)
+                        if n_idx is not None:
+                            self.acr[name].add(n_idx)
+                            self.acr_lower[name.lower()].add(n_idx)
 
         oa_f_p = os.path.join(self.ror_dir, "openalex_funder_to_ror.json")
         if os.path.exists(oa_f_p):
@@ -417,8 +423,16 @@ class FunderCandidateGenerator:
 
         low = self.tok.fold(s).lower()
         segs = segments(s)
+        lookup_segs = list(
+            dict.fromkeys(
+                v
+                for seg in segs
+                for v in ([seg, re.sub(r"\s*\([^)]*\)", "", seg).strip()] if "(" in seg else [seg])
+                if v
+            )
+        )
 
-        for seg in segs:
+        for seg in lookup_segs:
             nv = " ".join(re.findall(r"[^\W_]+", self.tok.fold(seg).lower()))
             if not nv:
                 continue

@@ -159,7 +159,16 @@ def _make_synthetic_dataset(root_dir: str) -> None:
             ]
         },
     )
-    _write_json(os.path.join(lookups_dir, "ambiguous_funder_names_ror.json"), {})
+    _write_json(
+        os.path.join(lookups_dir, "ambiguous_funder_names_ror.json"),
+        {
+            "ambiguous_names": {
+                "MEC": {"distinct_ror_ids": ["https://ror.org/029chgv08"]},
+                "M.E.C.": {"distinct_ror_ids": ["https://ror.org/029chgv08"]},
+                "Ministerio de Educación y Ciencia": {"distinct_ror_ids": ["https://ror.org/029chgv08"]},
+            }
+        },
+    )
     _write_json(
         os.path.join(lookups_dir, "scheme_to_ror_candidates.json"),
         {"general program": ["https://ror.org/01h0zpd94"]},
@@ -271,6 +280,26 @@ class TestCandidatesAndLoaders(unittest.TestCase):
 
         cands_m1 = self.cand_gen.generate_lexical_and_heuristic_candidates(uob_rec, 0, "funder_string", cap=48)
         self.assertNotIn("https://ror.org/04kp2b655", cands_m1)
+
+        # Ambiguous lookup table short-acronym and parenthetical country-qualifier stripping
+        for q_name in ("M.E.C. (Spain)", "Ministerio de Educación y Ciencia (Spain)"):
+            q_rec = {
+                "record_id": f"amb:{q_name}",
+                "funding_statement": None,
+                "work_context": None,
+                "assertions": [
+                    {
+                        "assertion_idx": 0,
+                        "funder_name": q_name,
+                        "asserted_funder_ids": [],
+                        "funding_scheme": [],
+                        "award_ids": [],
+                        "award_title": [],
+                    }
+                ],
+            }
+            q_cands = self.cand_gen.generate_lexical_and_heuristic_candidates(q_rec, 0, "funder_string", cap=48)
+            self.assertIn("https://ror.org/029chgv08", q_cands)
 
     def test_affil_ror_slot_reservation_and_mode_isolation(self) -> None:
         affil_rors = [
