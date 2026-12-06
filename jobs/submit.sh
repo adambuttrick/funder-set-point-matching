@@ -12,7 +12,7 @@
 #   jobs/submit.sh --shards 8 teacher_shard --flavor h200 --timeout 2h --detach
 #
 # Environment overrides:
-#   NAMESPACE  HF Jobs namespace (default: adambuttrick)
+#   NAMESPACE  Optional HF Jobs billing namespace (user or org)
 #   BUCKET     HF bucket path (default: adambuttrick/funder-set-point-matching-jobs)
 #   DATASET    HF dataset repo (default: adambuttrick/funder-set-point-matching-train-validation-test)
 #   IMAGE      Container image (default: ghcr.io/astral-sh/uv:0.12.1-python3.12-trixie)
@@ -48,7 +48,7 @@ shift
 root=$(cd "$(dirname "$0")/.." && pwd)
 [ -f "$root/jobs/$step.sh" ] || { echo "no step $step (jobs/$step.sh)" >&2; exit 2; }
 
-NAMESPACE=${NAMESPACE:-adambuttrick}
+NAMESPACE=${NAMESPACE:-}
 BUCKET=${BUCKET:-adambuttrick/funder-set-point-matching-jobs}
 DATASET=${DATASET:-adambuttrick/funder-set-point-matching-train-validation-test}
 IMAGE=${IMAGE:-ghcr.io/astral-sh/uv:0.12.1-python3.12-trixie}
@@ -82,8 +82,12 @@ fi
 submit() {  # NAME [OPTIONS OF hf jobs run]
     local name=$1
     shift
+    local ns_args=()
+    if [ -n "$NAMESPACE" ]; then
+        ns_args=(--namespace "$NAMESPACE")
+    fi
     "$HF_BIN" jobs run \
-        --namespace "$NAMESPACE" \
+        ${ns_args[@]+"${ns_args[@]}"} \
         --name "$name" \
         --label "project=funder-set-point-matching" \
         --label "step=$step" \
