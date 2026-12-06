@@ -33,6 +33,7 @@ import os
 import random
 import re
 import sys
+import threading
 import time
 import uuid
 
@@ -659,22 +660,38 @@ class FunderMatcher:
     def _lex_chunksize(self, n_tasks: int) -> int:
         return max(1, min(64, (n_tasks // max(1, self._workers * 4)) or 1))
 
-    def _solve_lex_tasks(self, plan: dict) -> list[list[str]]:
+    def _solve_lex_tasks(
+        self,
+        plan: dict,
+        abort_event: threading.Event | None = None,
+    ) -> list[list[str]]:
         tasks = plan["tasks"]
-        if not tasks:
+        if not tasks or (abort_event is not None and abort_event.is_set()):
             return []
         if self._lex_pool is not None:
-            return self._lex_pool.map(_run_lex_worker, tasks, chunksize=self._lex_chunksize(len(tasks)))
-        return [
-            self.cand_gen.generate_lexical_and_heuristic_candidates(
-                san_rec,
-                san_idx,
-                mode,
-                cap=cap,
-                sanitized=(san_rec, san_idx),
+            if abort_event is None:
+                return self._lex_pool.map(_run_lex_worker, tasks, chunksize=self._lex_chunksize(len(tasks)))
+            async_res = self._lex_pool.map_async(
+                _run_lex_worker, tasks, chunksize=self._lex_chunksize(len(tasks))
             )
-            for san_rec, san_idx, mode, cap in tasks
-        ]
+            while not async_res.ready():
+                if abort_event.wait(0.05):
+                    return []
+            return async_res.get()
+        out: list[list[str]] = []
+        for san_rec, san_idx, mode, cap in tasks:
+            if abort_event is not None and abort_event.is_set():
+                return []
+            out.append(
+                self.cand_gen.generate_lexical_and_heuristic_candidates(
+                    san_rec,
+                    san_idx,
+                    mode,
+                    cap=cap,
+                    sanitized=(san_rec, san_idx),
+                )
+            )
+        return out
 
     def _finish_candidate_plan(
         self,
@@ -916,12 +933,20 @@ def main(argv: list[str] | None = None) -> None:
                     done = _write_chunk(f, out_rows, len(part), t0)
                 return
 
+            abort_event = threading.Event()
+
             def _fetch_and_prepare():
+                if abort_event.is_set():
+                    return None
                 next_part = next(chunk_iter, None)
-                if next_part is None:
+                if next_part is None or abort_event.is_set():
                     return None
                 plan = matcher._build_candidate_plan(next_part)
-                lex_by_task = matcher._solve_lex_tasks(plan)
+                if abort_event.is_set():
+                    return None
+                lex_by_task = matcher._solve_lex_tasks(plan, abort_event=abort_event)
+                if abort_event.is_set():
+                    return None
                 return next_part, plan, lex_by_task
 
             part = next(chunk_iter, None)
@@ -947,8 +972,9 @@ def main(argv: list[str] | None = None) -> None:
                     part, plan, lex_by_task = prepared
                     q_texts, cands_list = matcher._finish_candidate_plan(plan, lex_by_task=lex_by_task)
             except BaseException:
+                abort_event.set()
+                bg_exec.shutdown(wait=True, cancel_futures=True)
                 matcher.close(terminate=True)
-                bg_exec.shutdown(wait=False, cancel_futures=True)
                 raise
             else:
                 bg_exec.shutdown(wait=True)

@@ -1010,10 +1010,13 @@ class TestHubLoaderAndPublisher(unittest.TestCase):
                 bg_release = threading.Event()
                 orig_solve = match.FunderMatcher._solve_lex_tasks
 
-                def _blocking_solve(self_fm, plan):
+                def _blocking_solve(self_fm, plan, abort_event=None):
                     bg_entered.set()
+                    if abort_event is not None:
+                        abort_event.wait(timeout=10.0)
+                        return []
                     bg_release.wait(timeout=10.0)
-                    return orig_solve(self_fm, plan)
+                    return orig_solve(self_fm, plan, abort_event=abort_event)
 
                 class _FailingSetMatcher:
                     @classmethod
@@ -1094,6 +1097,99 @@ class TestHubLoaderAndPublisher(unittest.TestCase):
         with mock.patch.dict(sys.modules, {"torch": _NoCudaAutocastTorch}):
             out = ret._encode(["hello"], "query", 384)
         self.assertEqual(out.device.type, "cpu")
+
+    def test_subprocess_run_abort_with_real_workers_no_atexit_hang(self) -> None:
+        import subprocess
+
+        ror_nsf = "https://ror.org/021nxhr62"
+        ror_wt = "https://ror.org/029chgv08"
+        ror_rows = [
+            {
+                "ror_id": ror_nsf,
+                "status": "active",
+                "name": "National Science Foundation",
+                "acronyms": ["NSF"],
+                "labels": [],
+                "aliases": [],
+                "places": [{"city": "Alexandria", "country": "United States", "cc": "US"}],
+                "types": ["funder"],
+                "fundref_ids": ["100000001"],
+                "relations": {},
+            },
+            {
+                "ror_id": ror_wt,
+                "status": "active",
+                "name": "Wellcome Trust",
+                "acronyms": ["WT"],
+                "labels": [],
+                "aliases": [],
+                "places": [{"city": "London", "country": "United Kingdom", "cc": "GB"}],
+                "types": ["funder"],
+                "fundref_ids": ["100010269"],
+                "relations": {},
+            },
+        ]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            rec_dir = os.path.join(tmp, "ror_records")
+            lookups_dir = os.path.join(tmp, "lookups")
+            os.makedirs(rec_dir, exist_ok=True)
+            os.makedirs(lookups_dir, exist_ok=True)
+            with gzip.open(os.path.join(rec_dir, "records.jsonl.gz"), "wt", encoding="utf-8") as gz:
+                for row in ror_rows:
+                    gz.write(json.dumps(row) + "\n")
+            for fn in ("withdrawn.json", "fundref_to_ror.json", "isni_to_ror.json", "grid_to_ror.json"):
+                with open(os.path.join(rec_dir, fn), "w", encoding="utf-8") as f:
+                    json.dump({}, f)
+
+            in_path = os.path.join(tmp, "in.txt")
+            out_path = os.path.join(tmp, "out.jsonl")
+            # 128 distinct lines with chunk_size=64 -> chunk 2 has 64 real tasks on real _lex_pool
+            with open(in_path, "w", encoding="utf-8") as f:
+                for i in range(128):
+                    f.write(f"National Science Foundation Grant {i} " + ("x " * 80) + "\n")
+
+            src_dir = os.path.join(ROOT_DIR, "src")
+            child_code = f"""
+import sys, time
+sys.path.insert(0, {src_dir!r})
+from funder_set_point import match
+
+class _Ret:
+    def __init__(self, *_a, **_kw): pass
+    def search(self, queries, k): return [[{ror_nsf!r}, {ror_wt!r}] for _ in queries]
+
+class _Set:
+    @classmethod
+    def from_pretrained(cls, *_a, **_kw): return cls()
+    def predict(self, pairs, batch_size=32, batch_tokens=65536):
+        time.sleep(0.05)
+        raise RuntimeError("CUDA OOM")
+
+match._DenseRetriever = _Ret
+match.SetMatcher = _Set
+match.main([
+    "run",
+    "--input", {in_path!r},
+    "--records", {rec_dir!r},
+    "--lookups", {lookups_dir!r},
+    "--retriever", "mock/ret",
+    "--set-model", "mock/set",
+    "--out", {out_path!r},
+    "--chunk-size", "64",
+    "--workers", "2",
+])
+"""
+            env = dict(os.environ, PYTHONPATH=src_dir)
+            res = subprocess.run(
+                [sys.executable, "-c", child_code],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("CUDA OOM", res.stderr)
 
 
 if __name__ == "__main__":
