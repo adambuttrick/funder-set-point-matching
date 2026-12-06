@@ -10,6 +10,7 @@
 #   RETRIEVER    Stage 1 retriever HF repo or local dir (default: adambuttrick/funder-set-point-retriever-e5-base)
 #   SET_MODEL    Stage 2 set model HF repo or local dir (default: adambuttrick/funder-set-point-set-model-mmbert-base)
 #   VECTORS      Precomputed ROR vectors .pt file (default: $BUCKET_ROOT/index/ror_vectors.pt)
+#   WORKERS      CPU worker processes for lexical candidate generation (default: min(8, max(1, cpus - 1)))
 #   MATCH_ARGS   Extra CLI flags for `funder_set_point.match`
 source "$(dirname "$0")/lib.sh"
 
@@ -20,10 +21,14 @@ MODE=${MODE:-run}
 RETRIEVER=${RETRIEVER:-adambuttrick/funder-set-point-retriever-e5-base}
 SET_MODEL=${SET_MODEL:-adambuttrick/funder-set-point-set-model-mmbert-base}
 VECTORS=${VECTORS:-$BUCKET_ROOT/index/ror_vectors.pt}
+_avail_cpus=$(cpus)
+_default_workers=$(( _avail_cpus > 1 ? _avail_cpus - 1 : 1 ))
+if [ "$_default_workers" -gt 8 ]; then _default_workers=8; fi
+WORKERS=${WORKERS:-$_default_workers}
 
 need "$INPUT"
 describe_job
-log "MODE=$MODE INPUT=$INPUT OUT=$OUT RETRIEVER=$RETRIEVER SET_MODEL=$SET_MODEL VECTORS=$VECTORS"
+log "MODE=$MODE INPUT=$INPUT OUT=$OUT WORKERS=$WORKERS RETRIEVER=$RETRIEVER SET_MODEL=$SET_MODEL VECTORS=$VECTORS"
 
 stage_dataset_to_local
 setup_gpu_env
@@ -42,6 +47,7 @@ run "$PY" -m funder_set_point.match "$MODE" \
     --retriever "$RETRIEVER" \
     --set-model "$SET_MODEL" \
     --record-vectors "$VECTORS" \
+    --workers "$WORKERS" \
     --out "$OUT" \
     --resume \
     ${match_extra[@]+"${match_extra[@]}"}

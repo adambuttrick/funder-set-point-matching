@@ -416,8 +416,9 @@ class FunderCandidateGenerator:
         scores = defaultdict(float)
 
         low = self.tok.fold(s).lower()
+        segs = segments(s)
 
-        for seg in segments(s):
+        for seg in segs:
             nv = " ".join(re.findall(r"[^\W_]+", self.tok.fold(seg).lower()))
             if not nv:
                 continue
@@ -447,7 +448,7 @@ class FunderCandidateGenerator:
                 if n is not None:
                     scores[n] = max(scores[n], 0.95)
 
-        wins = [set(self.tok.tokens(win)) for win in segments(s)]
+        wins = [set(self.tok.tokens(win)) for win in segs]
         for j, vi in self._screen(wins):
             T = wins[j]
             n, t = self.variants[vi]
@@ -545,13 +546,38 @@ class FunderCandidateGenerator:
             ]
         return []
 
-    def generate_candidates(self, record, focal_idx, cap=48, include_existing_label_hints=True):
+    def generate_candidates(
+        self,
+        record,
+        focal_idx,
+        cap=48,
+        include_existing_label_hints=True,
+        exclude_resolved_ids=None,
+        needed_new=None,
+        active_ids=None,
+        withdrawn_map=None,
+    ):
         """Return up to `cap` candidate ROR v2.16 record dicts for `(record, focal_idx)`."""
         assertions = record.get("assertions") or []
         focal = assertions[focal_idx]
         ccs = self._context_countries(record)
         ordered = []
         seen = set()
+        eff_active = self.active_ids if active_ids is None else active_ids
+        eff_withdrawn = self.withdrawn if withdrawn_map is None else withdrawn_map
+
+        def _count_new_resolved(items):
+            if exclude_resolved_ids is None:
+                return len(items)
+            new_seen = set()
+            for rid in items:
+                rr = resolve_ror(rid, eff_active, eff_withdrawn)
+                if rr and rr not in exclude_resolved_ids:
+                    new_seen.add(rr)
+            return len(new_seen)
+
+        def _needed_satisfied():
+            return needed_new is not None and _count_new_resolved(ordered) >= needed_new
 
         def add_id(rid):
             if not rid or len(ordered) >= cap:
@@ -661,26 +687,27 @@ class FunderCandidateGenerator:
                 for r in lbl.get(field) or []:
                     add_id(r)
 
-        seed_for_rels = list(ordered[:12])
-        for rid in seed_for_rels:
-            rrow = self.ror_by_id.get(rid)
-            if not rrow:
-                continue
-            rels = rrow.get("relations") or {}
-            for p_item in (rels.get("parent") or [])[:4]:
-                add_id(p_item["id"])
-            if len(ordered) < cap - 6:
-                for c_item in (rels.get("child") or [])[:2]:
-                    if c_item["name"].lower() in target_str.lower():
-                        add_id(c_item["id"])
+        if not _needed_satisfied():
+            seed_for_rels = list(ordered[:12])
+            for rid in seed_for_rels:
+                rrow = self.ror_by_id.get(rid)
+                if not rrow:
+                    continue
+                rels = rrow.get("relations") or {}
+                for p_item in (rels.get("parent") or [])[:4]:
+                    add_id(p_item["id"])
+                if len(ordered) < cap - 6:
+                    for c_item in (rels.get("child") or [])[:2]:
+                        if c_item["name"].lower() in target_str.lower():
+                            add_id(c_item["id"])
 
-        for rid in primary_hits[28:]:
-            add_id(rid)
+            for rid in primary_hits[28:]:
+                add_id(rid)
         stmt = record.get("funding_statement")
-        if stmt and len(ordered) < cap:
+        if stmt and len(ordered) < cap and not _needed_satisfied():
             for rid in self.search_text(stmt[:1200], context_ccs=ccs, k=10):
                 add_id(rid)
-        if venue_tokens and len(ordered) < cap:
+        if venue_tokens and len(ordered) < cap and not _needed_satisfied():
             venue_queries = ([" ".join(venue_tokens[:4])] if len(venue_tokens) > 1 else []) + venue_tokens[:4]
             for vq in venue_queries:
                 if len(ordered) >= cap:

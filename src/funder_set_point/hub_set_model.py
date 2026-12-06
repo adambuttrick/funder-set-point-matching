@@ -378,9 +378,10 @@ class Packer:
             if items
             else []
         )
-        n = np.array([len(cs) for _, cs in items], dtype=np.int64)
-        c = np.array([self.rid[x] for _, cs in items for x in cs], dtype=np.int64)
-        head = np.array([len(s) + 2 for s in st], dtype=np.int64)
+        n = np.fromiter((len(cs) for _, cs in items), dtype=np.int64, count=len(items))
+        rid_get = self.rid.__getitem__
+        c = np.fromiter((rid_get(x) for _, cs in items for x in cs), dtype=np.int64, count=int(n.sum()))
+        head = np.fromiter((len(s) + 2 for s in st), dtype=np.int64, count=len(st))
         per = np.repeat(np.maximum(1, np.minimum(self.card, (self.max_len - head) // np.maximum(n, 1) - 1)), n)
         r = self.rlen[c]
         k = np.minimum(r, per)
@@ -419,22 +420,51 @@ class Packer:
         return ids, cand, np.maximum(k, 1).astype(np.float32), cu, int(length.max())
 
 
+def _scores_from_flat(z_flat: np.ndarray, counts: np.ndarray) -> list[list[float]]:
+    if len(counts) == 0:
+        return []
+    z_r = np.round(z_flat, 4).tolist()
+    out: list[list[float]] = []
+    at = 0
+    for n_i in counts.tolist():
+        out.append(z_r[at:at + n_i])
+        at += n_i
+    return out
+
+
 @_no_grad
-def scores(model, packer, items, device, batch_size=32):
-    """Compute raw logits for each candidate of each item in padded batches, preserving item order."""
+def _padded_flat_scores(model, packer, items, device, batch_size=32):
     _require_torch()
     model.eval()
-    order = sorted(range(len(items)), key=lambda i: len(items[i][1]) * 40 + len(items[i][0]))
-    out = [[] for _ in items]
-    order = [i for i in order if items[i][1]]
+    counts = np.fromiter((len(cs) for _, cs in items), dtype=np.int64, count=len(items))
+    total = int(counts.sum())
+    z_flat = np.empty(total, dtype=np.float64)
+    if total == 0:
+        return z_flat, counts
+    item_start = np.zeros(len(items), dtype=np.int64)
+    if len(items) > 1:
+        np.cumsum(counts[:-1], out=item_start[1:])
+    order = sorted(
+        (i for i in range(len(items)) if counts[i] > 0),
+        key=lambda i: len(items[i][1]) * 40 + len(items[i][0]),
+    )
     for s in range(0, len(order), batch_size):
         idx = order[s:s + batch_size]
         ids, mask, seg, n = packer([items[i] for i in idx], device)
         with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=device.type == "cuda"):
-            z = model(ids, mask, seg, n).float().cpu()
+            z = model(ids, mask, seg, n).float().cpu().numpy().astype(np.float64)
         for j, i in enumerate(idx):
-            out[i] = [round(v, 4) for v in z[j, :len(items[i][1])].tolist()]
-    return out
+            c_len = int(counts[i])
+            st_i = int(item_start[i])
+            z_flat[st_i:st_i + c_len] = z[j, :c_len]
+    return z_flat, counts
+
+
+@_no_grad
+def scores(model, packer, items, device, batch_size=32):
+    """Compute raw logits for each candidate of each item in padded batches, preserving item order."""
+    z_flat, counts = _padded_flat_scores(model, packer, items, device, batch_size)
+    return _scores_from_flat(z_flat, counts)
 
 
 def token_batches(lengths, order, batch_tokens):
@@ -450,29 +480,40 @@ def token_batches(lengths, order, batch_tokens):
 
 
 @_no_grad
-def packed_scores(model, packer, items, device, batch_tokens=65536):
-    """Compute raw logits using unpadded FA2 packed batches of up to `batch_tokens` tokens."""
+def _packed_flat_scores(model, packer, items, device, batch_tokens=65536):
     _require_torch()
     model.eval()
     p = packer.plan(items)
+    total = int(p.n.sum())
+    z_flat = np.empty(total, dtype=np.float64)
+    if total == 0:
+        return z_flat, p.n
     order = [i for i in np.argsort(-p.length, kind="stable").tolist() if p.n[i]]
     batches = token_batches(p.length.tolist(), order, batch_tokens)
     pin = device.type == "cuda"
-    z = []
+    z_chunks = []
     for sel in batches:
         ids, cand, cnt, cu, m = packer.pack(p, sel)
         ids, cand, cnt, cu = (
             (torch.from_numpy(x).pin_memory() if pin else torch.from_numpy(x)).to(device, non_blocking=True)
             for x in (ids, cand, cnt, cu)
         )
-        z.append(model.forward_packed(ids, cand, cnt, cu, m))
-    z_list = torch.cat(z).cpu().tolist() if z else []
-    out = [[] for _ in items]
-    at = 0
-    for i in itertools.chain.from_iterable(batches):
-        out[i] = [round(v, 4) for v in z_list[at:at + p.n[i]]]
-        at += p.n[i]
-    return out
+        z_chunks.append(model.forward_packed(ids, cand, cnt, cu, m))
+    z_batched = torch.cat(z_chunks).float().cpu().numpy().astype(np.float64)
+    batch_order = np.fromiter(itertools.chain.from_iterable(batches), dtype=np.int64)
+    batch_n = p.n[batch_order]
+    item_start = np.zeros(len(items), dtype=np.int64)
+    if len(items) > 1:
+        np.cumsum(p.n[:-1], out=item_start[1:])
+    z_flat[ranges(item_start[batch_order], batch_n)] = z_batched
+    return z_flat, p.n
+
+
+@_no_grad
+def packed_scores(model, packer, items, device, batch_tokens=65536):
+    """Compute raw logits using unpadded FA2 packed batches of up to `batch_tokens` tokens."""
+    z_flat, counts = _packed_flat_scores(model, packer, items, device, batch_tokens)
+    return _scores_from_flat(z_flat, counts)
 
 
 def is_bare_mode1_query(query_text: str) -> bool:
@@ -561,22 +602,88 @@ class SetMatcher:
         path = model_folder(name_or_path, include_cards=(record_texts is None))
         return cls(path, record_texts, device, **kw)
 
+    def _raw_flat_scores(self, items, batch_size=32, batch_tokens=65536) -> tuple[np.ndarray, np.ndarray, list[int]]:
+        """Return `(z_flat, counts, offsets)` of raw fp64 logits in original item order."""
+        if self.packed:
+            z_flat, counts = _packed_flat_scores(self.model, self.packer, items, self.device, batch_tokens)
+        else:
+            z_flat, counts = _padded_flat_scores(self.model, self.packer, items, self.device, batch_size)
+        offsets = np.zeros(len(items) + 1, dtype=np.int64)
+        if len(items):
+            np.cumsum(counts, out=offsets[1:])
+        return z_flat, counts, offsets.tolist()
+
+    def _calibrated_flat_probs(
+        self, items, batch_size=32, batch_tokens=65536
+    ) -> tuple[np.ndarray, np.ndarray, list[int]]:
+        z_flat, counts, offsets = self._raw_flat_scores(items, batch_size, batch_tokens)
+        if len(z_flat) == 0:
+            return np.empty(0, dtype=np.float64), counts, offsets
+
+        z_r = np.round(z_flat, 4)
+        cal_by_mode = self.cfg.get("calibration_by_mode")
+        if (
+            isinstance(cal_by_mode, dict)
+            and isinstance(cal_by_mode.get("mode1"), dict)
+            and isinstance(cal_by_mode.get("contextual"), dict)
+            and "a" in cal_by_mode["mode1"]
+            and "b" in cal_by_mode["mode1"]
+            and "a" in cal_by_mode["contextual"]
+            and "b" in cal_by_mode["contextual"]
+        ):
+            m1_a, m1_b = float(cal_by_mode["mode1"]["a"]), float(cal_by_mode["mode1"]["b"])
+            ctx_a, ctx_b = float(cal_by_mode["contextual"]["a"]), float(cal_by_mode["contextual"]["b"])
+            is_m1 = np.fromiter(
+                (is_bare_mode1_query(q_text) for q_text, _ in items),
+                dtype=bool,
+                count=len(items),
+            )
+            a_vec = np.repeat(np.where(is_m1, m1_a, ctx_a), counts)
+            b_vec = np.repeat(np.where(is_m1, m1_b, ctx_b), counts)
+        elif not isinstance(cal_by_mode, dict):
+            cal = self.cfg["calibration"]
+            a_vec = float(cal["a"])
+            b_vec = float(cal["b"])
+        else:
+            a_arr = np.empty(len(items), dtype=np.float64)
+            b_arr = np.empty(len(items), dtype=np.float64)
+            for idx, (q_text, _) in enumerate(items):
+                a_i, b_i = resolve_query_calibration(self.cfg, q_text)
+                a_arr[idx] = a_i
+                b_arr[idx] = b_i
+            a_vec = np.repeat(a_arr, counts)
+            b_vec = np.repeat(b_arr, counts)
+
+        logits = np.clip(a_vec * z_r + b_vec, -80.0, 80.0)
+        p_flat = np.round(1.0 / (1.0 + np.exp(-logits)), 6)
+        return p_flat, counts, offsets
+
     def scores(self, items, batch_size=32, batch_tokens=65536):
         """Return raw logits for each candidate of each item."""
-        if self.packed:
-            return packed_scores(self.model, self.packer, items, self.device, batch_tokens)
-        return scores(self.model, self.packer, items, self.device, batch_size)
+        z_flat, counts, _ = self._raw_flat_scores(items, batch_size, batch_tokens)
+        return _scores_from_flat(z_flat, counts)
 
     def probabilities(self, items, batch_size=32, batch_tokens=65536):
         """Return `[(ror_id, prob), ...]` for every candidate of each item."""
-        z = self.scores(items, batch_size, batch_tokens)
-        out = []
-        for (q_text, cands), zz in zip(items, z):
-            a, b = resolve_query_calibration(self.cfg, q_text)
-            out.append([(x, calibrate(v, a, b)) for x, v in zip(cands, zz)])
-        return out
+        p_flat, _, offsets = self._calibrated_flat_probs(items, batch_size, batch_tokens)
+        p_list = p_flat.tolist()
+        return [
+            list(zip(cands, p_list[offsets[i]:offsets[i + 1]]))
+            for i, (_, cands) in enumerate(items)
+        ]
 
     def predict(self, items, batch_size=32, batch_tokens=65536):
         """Return `[(ror_id, prob), ...]` with `prob >= threshold` for each item."""
-        t = self.cfg.get("threshold", 0.5)
-        return [[(x, p) for x, p in row if p >= t] for row in self.probabilities(items, batch_size, batch_tokens)]
+        t = float(self.cfg.get("threshold", 0.5))
+        p_flat, _, offsets = self._calibrated_flat_probs(items, batch_size, batch_tokens)
+        out = [[] for _ in items]
+        if len(p_flat) == 0:
+            return out
+        keep_idx = np.flatnonzero(p_flat >= t)
+        if len(keep_idx) == 0:
+            return out
+        off_arr = np.asarray(offsets, dtype=np.int64)
+        item_idx = np.searchsorted(off_arr[1:], keep_idx, side="right")
+        for flat_pos, i, prob in zip(keep_idx.tolist(), item_idx.tolist(), p_flat[keep_idx].tolist()):
+            out[i].append((items[i][1][flat_pos - offsets[i]], prob))
+        return out

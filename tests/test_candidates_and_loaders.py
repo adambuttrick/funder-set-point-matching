@@ -416,6 +416,132 @@ class TestCandidatesAndLoaders(unittest.TestCase):
         self.assertEqual(sorted(deterministic_shuffle_candidates(["a", "b", "c", "a"], "q", seed=1363)), ["a", "b", "c"])
         self.assertEqual(len(MODES), 5)
 
+    def test_merge_early_exit_bit_exact_across_modes(self) -> None:
+        from funder_set_point.data_loader import sanitize_record_for_mode
+
+        long_stmt = (
+            "This work was supported by National Science Foundation, Wellcome Trust, "
+            "Ministry of Science and Technology, and National Natural Science Foundation of China. "
+            + ("filler research funding acknowledgment text " * 40)
+            + "Filler Research Organization 49."
+        )
+        record = {
+            "record_id": "test:early_exit",
+            "funding_statement": long_stmt,
+            "assertions": [
+                {
+                    "assertion_idx": 0,
+                    "funder_name": (
+                        "Filler Research Organization 15 ; Filler Research Organization 16 ; "
+                        "Filler Research Organization 17 ; Filler Research Organization 18 ; "
+                        "Filler Research Organization 19 ; Filler Research Organization 20"
+                    ),
+                    "asserted_funder_ids": [],
+                    "funding_scheme": ["General Program"],
+                    "award_ids": ["DMS-123"],
+                    "award_title": [
+                        "Filler Research Organization 21 ; Filler Research Organization 22 ; "
+                        "Filler Research Organization 23 ; Filler Research Organization 24 ; "
+                        "National Science Foundation"
+                    ],
+                },
+                {
+                    "assertion_idx": 1,
+                    "funder_name": "Wellcome Trust",
+                    "asserted_funder_ids": [{"type": "fundref", "id": "100010269", "asserted_by": "publisher"}],
+                    "funding_scheme": [],
+                    "award_ids": [],
+                    "award_title": [],
+                },
+            ],
+            "work_context": {
+                "affiliation_countries": ["US", "GB"],
+                "affiliation_rors": ["https://ror.org/04kp2b655"],
+                "venue": "bl.brighton",
+                "title": "Early Exit Parity Check",
+            },
+        }
+        dense_hits = [f"https://ror.org/09fill{i:03d}" for i in range(12)]
+
+        # Case 1: needed_new is satisfied before stmt[:1200]
+        for cap, dense_k in ((16, 12), (18, 12)):
+            for mode in MODES:
+                san_rec, san_idx = sanitize_record_for_mode(record, 0, mode, self.blocked)
+                full_lex = self.cand_gen.generate_lexical_and_heuristic_candidates(
+                    san_rec,
+                    san_idx,
+                    mode,
+                    cap=cap,
+                    sanitized=(san_rec, san_idx),
+                    exclude_resolved_ids=None,
+                    needed_new=None,
+                )
+                ref_merged, ref_q = self.cand_gen.merge_and_shuffle_candidates(
+                    record,
+                    0,
+                    mode,
+                    dense_ror_ids=dense_hits,
+                    dense_k=dense_k,
+                    cap=cap,
+                    shuffle=True,
+                    lex_ror_ids=full_lex,
+                )
+                fast_merged, fast_q = self.cand_gen.merge_and_shuffle_candidates(
+                    record,
+                    0,
+                    mode,
+                    dense_ror_ids=dense_hits,
+                    dense_k=dense_k,
+                    cap=cap,
+                    shuffle=True,
+                    query_text=ref_q,
+                )
+                self.assertEqual(fast_q, ref_q)
+                self.assertEqual(fast_merged, ref_merged, f"Mismatch for mode={mode}, cap={cap}")
+
+        # Verify stmt[:1200] search_text is actually skipped in Mode 5 when needed_new is satisfied early
+        seen_calls: list[str] = []
+        orig_search = self.cand_gen.gen.search_text
+
+        def _spy_search(s, *args, **kwargs):
+            seen_calls.append(str(s))
+            return orig_search(s, *args, **kwargs)
+
+        try:
+            self.cand_gen.gen.search_text = _spy_search
+            self.cand_gen.merge_and_shuffle_candidates(
+                record,
+                0,
+                "statement_and_assertions",
+                dense_ror_ids=dense_hits,
+                dense_k=12,
+                cap=16,
+                shuffle=True,
+            )
+            self.assertFalse(any(c.startswith("This work was supported by") for c in seen_calls))
+
+            # Case 2: when needed_new is NOT satisfied early, stmt[:1200] MUST still run and match full scan
+            seen_calls.clear()
+            sparse_rec = {
+                "record_id": "test:need_stmt",
+                "funding_statement": "Supported by Wellcome Trust and National Science Foundation.",
+                "assertions": [{"assertion_idx": 0, "funder_name": "ZzzUnknownTokenQxz"}],
+            }
+            full_sparse = self.cand_gen.generate_lexical_and_heuristic_candidates(
+                sparse_rec, 0, "statement_and_assertions", cap=48, exclude_resolved_ids=None, needed_new=None
+            )
+            ref_sparse, _ = self.cand_gen.merge_and_shuffle_candidates(
+                sparse_rec, 0, "statement_and_assertions", dense_ror_ids=dense_hits[:4], dense_k=4, cap=48, lex_ror_ids=full_sparse
+            )
+            fast_sparse, _ = self.cand_gen.merge_and_shuffle_candidates(
+                sparse_rec, 0, "statement_and_assertions", dense_ror_ids=dense_hits[:4], dense_k=4, cap=48
+            )
+            self.assertTrue(any("Wellcome Trust" in c for c in seen_calls))
+            self.assertEqual(fast_sparse, ref_sparse)
+            self.assertIn("https://ror.org/029chgv08", fast_sparse)
+        finally:
+            self.cand_gen.gen.search_text = orig_search
+
 
 if __name__ == "__main__":
     unittest.main()

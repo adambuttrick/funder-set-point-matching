@@ -21,17 +21,20 @@ incomplete trailing line of `--out` and processes the remaining input items.
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import contextlib
 import gzip
 import hashlib
 import io
 import itertools
 import json
+import multiprocessing as mp
 import os
 import random
 import re
 import sys
 import time
+import uuid
 
 from funder_set_point.data_loader import (
     ModeIsolatedCandidateGenerator,
@@ -46,6 +49,53 @@ from funder_set_point.serialize import best_available_mode
 
 DEFAULT_RETRIEVER_REPO = "adambuttrick/funder-set-point-retriever-e5-base"
 DEFAULT_SET_MODEL_REPO = "adambuttrick/funder-set-point-set-model-mmbert-base"
+
+_FORK_CAND_GENS: dict[str, ModeIsolatedCandidateGenerator] = {}
+_WORKER_CAND_GEN: ModeIsolatedCandidateGenerator | None = None
+
+
+def _can_use_fork() -> bool:
+    if not sys.platform.startswith("linux"):
+        return False
+    torch_mod = sys.modules.get("torch")
+    if torch_mod is not None:
+        try:
+            if torch_mod.cuda.is_initialized():
+                return False
+        except Exception:
+            pass
+    return True
+
+
+def _init_lex_worker(
+    fork_key: str | None,
+    root_dir: str,
+    records_dir: str,
+    lookups_dir: str | None,
+    blocked_fundrefs: frozenset[str],
+) -> None:
+    global _WORKER_CAND_GEN
+    if fork_key is not None and fork_key in _FORK_CAND_GENS:
+        _WORKER_CAND_GEN = _FORK_CAND_GENS[fork_key]
+        return
+    _WORKER_CAND_GEN = ModeIsolatedCandidateGenerator(
+        root_dir=root_dir,
+        blocked_fundrefs=blocked_fundrefs,
+        records_dir=records_dir,
+        lookups_dir=lookups_dir,
+    )
+
+
+def _run_lex_worker(task: tuple[dict, int, str, int]) -> list[str]:
+    san_rec, san_idx, mode, cap = task
+    assert _WORKER_CAND_GEN is not None
+    return _WORKER_CAND_GEN.generate_lexical_and_heuristic_candidates(
+        san_rec,
+        san_idx,
+        mode,
+        cap=cap,
+        sanitized=(san_rec, san_idx),
+    )
 
 _TARGET_SECTION_RE = re.compile(r"\[TARGET\]\s*(.*?)(?=\s+\[(?:SIBLINGS|WORK|STATEMENT)\]|$)", re.S)
 _STRUCTURED_QUERY_FIELDS = (
@@ -299,7 +349,7 @@ class _DenseRetriever:
         records_dir: str,
         card_texts: dict[str, str],
         device: str | None = None,
-        batch_size: int = 256,
+        batch_size: int = 512,
         record_length: int = 128,
         query_length: int = 384,
         vectors_path: str | None = None,
@@ -384,24 +434,26 @@ class _DenseRetriever:
             return torch.empty((0, self.vectors.shape[1] if hasattr(self, "vectors") else 768), device=self.device)
         self.model.max_seq_length = max_length
         prompts = getattr(self.model, "prompts", None) or {}
-        if role in prompts:
-            v = self.model.encode(
-                texts,
-                prompt_name=role,
-                batch_size=self.batch_size,
-                convert_to_tensor=True,
-                normalize_embeddings=True,
-                show_progress_bar=False,
-            )
-        else:
-            prefix = f"{role}: "
-            v = self.model.encode(
-                [prefix + t for t in texts],
-                batch_size=self.batch_size,
-                convert_to_tensor=True,
-                normalize_embeddings=True,
-                show_progress_bar=False,
-            )
+        use_bf16 = self.device.type == "cuda" and torch.cuda.is_bf16_supported()
+        with torch.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=use_bf16):
+            if role in prompts:
+                v = self.model.encode(
+                    texts,
+                    prompt_name=role,
+                    batch_size=self.batch_size,
+                    convert_to_tensor=True,
+                    normalize_embeddings=True,
+                    show_progress_bar=False,
+                )
+            else:
+                prefix = f"{role}: "
+                v = self.model.encode(
+                    [prefix + t for t in texts],
+                    batch_size=self.batch_size,
+                    convert_to_tensor=True,
+                    normalize_embeddings=True,
+                    show_progress_bar=False,
+                )
         return v.half() if v.device.type == "cuda" else v.float()
 
     def search(self, texts: list[str], k: int, chunk: int = 1024) -> list[list[str]]:
@@ -444,15 +496,21 @@ class FunderMatcher:
         dense_k: int = 32,
         cap: int = 48,
         seed: int = 1363,
-        retriever_batch_size: int = 256,
+        retriever_batch_size: int = 512,
+        workers: int = 1,
         **set_model_kw,
     ):
+        if workers < 1:
+            raise ValueError(f"workers must be >= 1, got {workers}")
         root = default_root_dir()
         self.records_dir = records_dir or os.path.join(root, "data", "ror_records")
         self.lookups_dir = lookups_dir
         self.dense_k = dense_k
         self.cap = cap
         self.seed = seed
+        self._workers = workers
+        self._lex_pool = None
+        self._fork_gen_key = None
 
         self.blocked_fundrefs = load_all_blocked_fundref_ids(
             root_dir=root,
@@ -466,34 +524,83 @@ class FunderMatcher:
             lookups_dir=lookups_dir,
         )
         self.card_texts = _build_card_texts(self.cand_gen.gen.records, self.blocked_fundrefs)
-        self.retriever = (
-            _DenseRetriever(
-                retriever,
-                self.cand_gen.gen.records,
-                self.records_dir,
-                self.card_texts,
-                device=device,
-                batch_size=retriever_batch_size,
-                vectors_path=record_vectors,
-            )
-            if retriever
-            else None
-        )
-        self.set_model = (
-            SetMatcher.from_pretrained(set_model, self.card_texts, device=device, **set_model_kw)
-            if set_model
-            else None
-        )
 
-    def _candidates_from_normalized(self, norm_items: list[tuple[str, str, dict, int, str]]) -> tuple[list[str], list[list[str]]]:
-        if not norm_items:
-            return [], []
+        # Create the lexical multiprocessing pool BEFORE initializing CUDA models so Linux can fork COW.
+        if workers > 1:
+            use_fork = _can_use_fork()
+            ctx = mp.get_context("fork" if use_fork else "spawn")
+            if use_fork:
+                self._fork_gen_key = uuid.uuid4().hex
+                _FORK_CAND_GENS[self._fork_gen_key] = self.cand_gen
+            self._lex_pool = ctx.Pool(
+                processes=workers,
+                initializer=_init_lex_worker,
+                initargs=(
+                    self._fork_gen_key,
+                    root,
+                    self.records_dir,
+                    lookups_dir,
+                    self.blocked_fundrefs,
+                ),
+            )
+
+        try:
+            self.retriever = (
+                _DenseRetriever(
+                    retriever,
+                    self.cand_gen.gen.records,
+                    self.records_dir,
+                    self.card_texts,
+                    device=device,
+                    batch_size=retriever_batch_size,
+                    vectors_path=record_vectors,
+                )
+                if retriever
+                else None
+            )
+            self.set_model = (
+                SetMatcher.from_pretrained(set_model, self.card_texts, device=device, **set_model_kw)
+                if set_model
+                else None
+            )
+        except Exception:
+            self.close()
+            raise
+
+    def close(self) -> None:
+        """Shut down the lexical worker pool, if active."""
+        pool = getattr(self, "_lex_pool", None)
+        if pool is not None:
+            self._lex_pool = None
+            try:
+                pool.close()
+                pool.join()
+            except Exception:
+                with contextlib.suppress(Exception):
+                    pool.terminate()
+                    pool.join()
+        fork_key = getattr(self, "_fork_gen_key", None)
+        if fork_key is not None:
+            self._fork_gen_key = None
+            _FORK_CAND_GENS.pop(fork_key, None)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        with contextlib.suppress(Exception):
+            self.close()
+
+    def _build_candidate_plan(self, norm_items: list[tuple[str, str, dict, int, str]]) -> dict:
+        from funder_set_point.data_loader import sanitize_record_for_mode
+
         q_texts = [it[1] for it in norm_items]
         uniq_q, q_at = unique(q_texts)
-        dense_hits = self.retriever.search(uniq_q, self.dense_k) if self.retriever else [[] for _ in uniq_q]
 
-        # Cache merged candidates by (query_text, mode, focal_idx, affil_rors) within the batch
-        def _cache_key(it, qi):
+        def _cache_key(it):
             _, q_text, rec, fidx, mode = it
             arors = tuple((rec.get("work_context") or {}).get("affiliation_rors") or ())
             sib_ids = tuple(
@@ -505,33 +612,107 @@ class FunderMatcher:
             )
             return (q_text, mode, arors, sib_ids)
 
-        keys = [_cache_key(it, qi) for it, qi in zip(norm_items, q_at)]
+        keys = [_cache_key(it) for it in norm_items]
         uniq_keys, key_at = unique(keys)
         first_idx = {}
         for pos, k in enumerate(keys):
             first_idx.setdefault(k, pos)
 
-        cands_uniq: list[list[str]] = []
-        for k in uniq_keys:
+        sanitized_items: list[tuple[int, dict, int, str, str, int] | None] = []
+        tasks: list[tuple[dict, int, str, int]] = []
+        task_of_ukey: dict[int, int] = {}
+        for u_idx, k in enumerate(uniq_keys):
             pos = first_idx[k]
             _, q_text, rec, fidx, mode = norm_items[pos]
-            d_ids = dense_hits[q_at[pos]]
             if not q_text:
+                sanitized_items.append(None)
+                continue
+            san_rec, san_idx = sanitize_record_for_mode(rec, fidx, mode, self.blocked_fundrefs)
+            compact_rec = {
+                "assertions": san_rec["assertions"],
+                "work_context": san_rec.get("work_context"),
+                "funding_statement": san_rec.get("funding_statement"),
+            }
+            sanitized_items.append((pos, compact_rec, san_idx, mode, q_text, q_at[pos]))
+            task_of_ukey[u_idx] = len(tasks)
+            tasks.append((compact_rec, san_idx, mode, self.cap))
+
+        return {
+            "q_texts": q_texts,
+            "uniq_q": uniq_q,
+            "key_at": key_at,
+            "sanitized_items": sanitized_items,
+            "tasks": tasks,
+            "task_of_ukey": task_of_ukey,
+        }
+
+    def _lex_chunksize(self, n_tasks: int) -> int:
+        return max(1, min(64, (n_tasks // max(1, self._workers * 4)) or 1))
+
+    def _solve_lex_tasks(self, plan: dict) -> list[list[str]]:
+        tasks = plan["tasks"]
+        if not tasks:
+            return []
+        if self._lex_pool is not None:
+            return self._lex_pool.map(_run_lex_worker, tasks, chunksize=self._lex_chunksize(len(tasks)))
+        return [
+            self.cand_gen.generate_lexical_and_heuristic_candidates(
+                san_rec,
+                san_idx,
+                mode,
+                cap=cap,
+                sanitized=(san_rec, san_idx),
+            )
+            for san_rec, san_idx, mode, cap in tasks
+        ]
+
+    def _finish_candidate_plan(
+        self,
+        plan: dict,
+        lex_by_task: list[list[str]] | None = None,
+        dense_hits: list[list[str]] | None = None,
+    ) -> tuple[list[str], list[list[str]]]:
+        uniq_q = plan["uniq_q"]
+        if dense_hits is None:
+            dense_hits = self.retriever.search(uniq_q, self.dense_k) if self.retriever else [[] for _ in uniq_q]
+        task_of_ukey = plan["task_of_ukey"]
+        cands_uniq: list[list[str]] = []
+        for u_idx, item in enumerate(plan["sanitized_items"]):
+            if item is None:
                 cands_uniq.append([])
                 continue
+            _, compact_rec, san_idx, mode, q_text, qi = item
+            d_ids = dense_hits[qi]
+            lex_ids = lex_by_task[task_of_ukey[u_idx]] if lex_by_task is not None else None
             merged, _ = self.cand_gen.merge_and_shuffle_candidates(
-                rec,
-                fidx,
+                compact_rec,
+                san_idx,
                 mode,
                 dense_ror_ids=d_ids,
                 dense_k=self.dense_k,
                 cap=self.cap,
                 seed=self.seed,
                 shuffle=True,
+                query_text=q_text,
+                sanitized=(compact_rec, san_idx),
+                lex_ror_ids=lex_ids,
             )
             cands_uniq.append(merged)
+        return plan["q_texts"], [cands_uniq[i] for i in plan["key_at"]]
 
-        return q_texts, [cands_uniq[i] for i in key_at]
+    def _candidates_from_normalized(self, norm_items: list[tuple[str, str, dict, int, str]]) -> tuple[list[str], list[list[str]]]:
+        if not norm_items:
+            return [], []
+        plan = self._build_candidate_plan(norm_items)
+        tasks = plan["tasks"]
+        lex_async = (
+            self._lex_pool.map_async(_run_lex_worker, tasks, chunksize=self._lex_chunksize(len(tasks)))
+            if self._lex_pool is not None and tasks
+            else None
+        )
+        dense_hits = self.retriever.search(plan["uniq_q"], self.dense_k) if self.retriever else [[] for _ in plan["uniq_q"]]
+        lex_by_task = lex_async.get() if lex_async is not None else None
+        return self._finish_candidate_plan(plan, lex_by_task=lex_by_task, dense_hits=dense_hits)
 
     def candidates(self, inputs) -> list[list[str]]:
         """Generate up to `cap` merged and deterministically shuffled candidate ROR IDs for each input."""
@@ -638,7 +819,8 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--device", default=None)
     ap.add_argument("--batch-size", type=int, default=32, help="Batch size for padded encoder execution")
     ap.add_argument("--batch-tokens", type=int, default=65536, help="Tokens per packed batch (CUDA + flash-attn)")
-    ap.add_argument("--retriever-batch-size", type=int, default=256)
+    ap.add_argument("--retriever-batch-size", type=int, default=512)
+    ap.add_argument("--workers", type=int, default=1, help="CPU worker processes for lexical candidate generation")
     ap.add_argument("--no-compile", action="store_true", help="Disable torch.compile for packed set model")
     ap.add_argument("--chunk-size", type=int, default=100000, help="Rows processed and flushed per chunk")
     ap.add_argument("--resume", action="store_true", help="Keep complete rows of --out and process the rest")
@@ -654,6 +836,8 @@ def main(argv: list[str] | None = None) -> None:
         ap.error("--resume needs an --out that is not gzip")
     if a.chunk_size < 1:
         ap.error("--chunk-size must be at least 1")
+    if a.workers < 1:
+        ap.error("--workers must be at least 1")
     if a.mode != "answer" and not a.retriever:
         ap.error("candidates and run need --retriever")
     if a.mode != "candidates" and not a.set_model:
@@ -661,64 +845,97 @@ def main(argv: list[str] | None = None) -> None:
 
     done = _complete_rows(a.out) if a.resume else 0
 
+    out_dir = os.path.dirname(os.path.abspath(a.out))
+    if out_dir:
+        os.makedirs(out_dir, exist_ok=True)
+
+    def _write_chunk(f, out_rows, n_rows: int, t0: float) -> int:
+        f.write("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in out_rows))
+        f.flush()
+        with contextlib.suppress(OSError):
+            os.fsync(f.fileno())
+        dt = time.perf_counter() - t0
+        print(
+            f"{done + n_rows} rows done: {n_rows} in {dt:.1f} s, {n_rows / max(dt, 1e-6):.0f} each second",
+            file=sys.stderr,
+            flush=True,
+        )
+        return done + n_rows
+
     if a.mode == "answer":
         root = default_root_dir()
         blocked = load_all_blocked_fundref_ids(root_dir=root, records_dir=a.records, lookups_dir=a.lookups)
         card_texts = _load_records_for_answer(a.records, blocked)
         matcher = SetMatcher.from_pretrained(a.set_model, card_texts, device=a.device, compile=not a.no_compile)
         rows = itertools.islice(_iter_jsonl_rows(a.input), done, None)
+        with _open_text(a.out, "a" if a.resume else "w") as f:
+            for part in _chunks(rows, a.chunk_size, done):
+                t0 = time.perf_counter()
+                keys = [str(r["id"]) for r in part]
+                pairs = [((r.get("query") if r.get("query") is not None else r["text"]), tuple(r["candidates"])) for r in part]
+                u, at = unique(pairs)
+                pred = matcher.predict([(q, list(c)) for q, c in u], a.batch_size, a.batch_tokens)
+                out_rows = [answer_row(k, pred[i]) for k, i in zip(keys, at)]
+                done = _write_chunk(f, out_rows, len(part), t0)
+        return
 
-        def work(part):
-            keys = [str(r["id"]) for r in part]
-            pairs = [((r.get("query") if r.get("query") is not None else r["text"]), tuple(r["candidates"])) for r in part]
-            u, at = unique(pairs)
-            pred = matcher.predict([(q, list(c)) for q, c in u], a.batch_size, a.batch_tokens)
-            return [answer_row(k, pred[i]) for k, i in zip(keys, at)]
-    else:
-        matcher = FunderMatcher(
-            records_dir=a.records,
-            retriever=a.retriever,
-            set_model=a.set_model if a.mode == "run" else None,
-            lookups_dir=a.lookups,
-            record_vectors=a.record_vectors,
-            device=a.device,
-            dense_k=a.dense_k,
-            cap=a.cap,
-            seed=a.seed,
-            retriever_batch_size=a.retriever_batch_size,
-            compile=not a.no_compile,
-        )
+    with FunderMatcher(
+        records_dir=a.records,
+        retriever=a.retriever,
+        set_model=a.set_model if a.mode == "run" else None,
+        lookups_dir=a.lookups,
+        record_vectors=a.record_vectors,
+        device=a.device,
+        dense_k=a.dense_k,
+        cap=a.cap,
+        seed=a.seed,
+        retriever_batch_size=a.retriever_batch_size,
+        workers=a.workers,
+        compile=not a.no_compile,
+    ) as matcher:
         rows = _iter_input_items(a.input, a.text_field, a.id_field, matcher.blocked_fundrefs, skip=done)
-
-        def work(part):
+        chunk_iter = _chunks(rows, a.chunk_size, done)
+        with _open_text(a.out, "a" if a.resume else "w") as f:
             if a.mode == "candidates":
-                q_texts, cands_list = matcher._candidates_from_normalized(part)
-                return [
-                    {"id": it[0], "query": q, "candidates": c}
-                    for it, q, c in zip(part, q_texts, cands_list)
-                ]
-            q_texts, cands_list = matcher._candidates_from_normalized(part)
-            pair_keys = [(q, tuple(c)) for q, c in zip(q_texts, cands_list)]
-            u, at = unique(pair_keys)
-            pred = matcher.set_model.predict([(q, list(c)) for q, c in u], a.batch_size, a.batch_tokens)
-            return [answer_row(it[0], pred[i]) for it, i in zip(part, at)]
+                for part in chunk_iter:
+                    t0 = time.perf_counter()
+                    q_texts, cands_list = matcher._candidates_from_normalized(part)
+                    out_rows = [
+                        {"id": it[0], "query": q, "candidates": c}
+                        for it, q, c in zip(part, q_texts, cands_list)
+                    ]
+                    done = _write_chunk(f, out_rows, len(part), t0)
+                return
 
-    out_dir = os.path.dirname(os.path.abspath(a.out))
-    if out_dir:
-        os.makedirs(out_dir, exist_ok=True)
-    with _open_text(a.out, "a" if a.resume else "w") as f:
-        for part in _chunks(rows, a.chunk_size, done):
-            t = time.perf_counter()
-            f.write("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in work(part)))
-            f.flush()
-            with contextlib.suppress(OSError):
-                os.fsync(f.fileno())
-            done, t = done + len(part), time.perf_counter() - t
-            print(
-                f"{done} rows done: {len(part)} in {t:.1f} s, {len(part) / max(t, 1e-6):.0f} each second",
-                file=sys.stderr,
-                flush=True,
-            )
+            def _fetch_and_prepare():
+                next_part = next(chunk_iter, None)
+                if next_part is None:
+                    return None
+                plan = matcher._build_candidate_plan(next_part)
+                lex_by_task = matcher._solve_lex_tasks(plan)
+                return next_part, plan, lex_by_task
+
+            part = next(chunk_iter, None)
+            if part is None:
+                return
+            t0 = time.perf_counter()
+            q_texts, cands_list = matcher._candidates_from_normalized(part)
+            with ThreadPoolExecutor(max_workers=1) as bg_exec:
+                while True:
+                    # Only CPU chunk prep and lexical generation run on bg_exec while GPU scores `part`.
+                    next_future = bg_exec.submit(_fetch_and_prepare)
+                    pair_keys = [(q, tuple(c)) for q, c in zip(q_texts, cands_list)]
+                    u, at = unique(pair_keys)
+                    pred = matcher.set_model.predict([(q, list(c)) for q, c in u], a.batch_size, a.batch_tokens)
+                    out_rows = [answer_row(it[0], pred[i]) for it, i in zip(part, at)]
+                    done = _write_chunk(f, out_rows, len(part), t0)
+
+                    prepared = next_future.result()
+                    if prepared is None:
+                        break
+                    t0 = time.perf_counter()
+                    part, plan, lex_by_task = prepared
+                    q_texts, cands_list = matcher._finish_candidate_plan(plan, lex_by_task=lex_by_task)
 
 
 if __name__ == "__main__":

@@ -344,27 +344,49 @@ class ModeIsolatedCandidateGenerator:
         focal_idx: int,
         mode: str,
         cap: int = 48,
+        sanitized: tuple[dict, int] | None = None,
+        exclude_resolved_ids: set[str] | frozenset[str] | None = None,
+        needed_new: int | None = None,
     ) -> list[str]:
         """Generate up to `cap` mode-isolated candidate ROR IDs for `(record, focal_idx)`."""
-        if cap <= 0:
+        if cap <= 0 or (needed_new is not None and needed_new <= 0):
             return []
-        san_rec, san_idx = sanitize_record_for_mode(record, focal_idx, mode, self.blocked_fundrefs)
-        rows = self.gen.generate_candidates(san_rec, san_idx, cap=cap, include_existing_label_hints=False)
+        san_rec, san_idx = (
+            sanitized
+            if sanitized is not None
+            else sanitize_record_for_mode(record, focal_idx, mode, self.blocked_fundrefs)
+        )
+        rows = self.gen.generate_candidates(
+            san_rec,
+            san_idx,
+            cap=cap,
+            include_existing_label_hints=False,
+            exclude_resolved_ids=exclude_resolved_ids,
+            needed_new=needed_new,
+            active_ids=self.active_ids,
+            withdrawn_map=self.withdrawn,
+        )
         out = _resolve_dedup_rors((r["ror_id"] for r in rows), self.active_ids, self.withdrawn)
         seen = set(out)
 
         if mode in ("funder_and_award", "assertion_set", "work_metadata", "statement_and_assertions") and len(out) < cap:
-            for sch in san_rec["assertions"][san_idx].get("funding_scheme") or []:
-                nk = " ".join(re.findall(r"[^\W_]+", self.gen.tok.fold(sch).lower()))
-                for rid in self.gen.scheme_to_rors.get(nk, ()):
+            new_count = (
+                len(out)
+                if exclude_resolved_ids is None
+                else sum(1 for r in out if r not in exclude_resolved_ids)
+            )
+            if needed_new is None or new_count < needed_new:
+                for sch in san_rec["assertions"][san_idx].get("funding_scheme") or []:
+                    nk = " ".join(re.findall(r"[^\W_]+", self.gen.tok.fold(sch).lower()))
+                    for rid in self.gen.scheme_to_rors.get(nk, ()):
+                        if len(out) >= cap:
+                            break
+                        rr = resolve_ror(rid, self.active_ids, self.withdrawn)
+                        if rr and rr not in seen:
+                            seen.add(rr)
+                            out.append(rr)
                     if len(out) >= cap:
                         break
-                    rr = resolve_ror(rid, self.active_ids, self.withdrawn)
-                    if rr and rr not in seen:
-                        seen.add(rr)
-                        out.append(rr)
-                if len(out) >= cap:
-                    break
 
         return out[:cap]
 
@@ -378,10 +400,18 @@ class ModeIsolatedCandidateGenerator:
         cap: int = 48,
         seed: int = 1363,
         shuffle: bool = True,
+        query_text: str | None = None,
+        sanitized: tuple[dict, int] | None = None,
+        lex_ror_ids=None,
     ) -> tuple[list[str], str]:
         """Merge dense retriever hits and lexical/heuristic candidates, then optionally shuffle deterministically."""
-        san_rec, san_idx = sanitize_record_for_mode(record, focal_idx, mode, self.blocked_fundrefs)
-        query_text = serialize_query(san_rec, san_idx, mode=mode, include_focal_ids=False) or ""
+        san_rec, san_idx = (
+            sanitized
+            if sanitized is not None
+            else sanitize_record_for_mode(record, focal_idx, mode, self.blocked_fundrefs)
+        )
+        if query_text is None:
+            query_text = serialize_query(san_rec, san_idx, mode=mode, include_focal_ids=False) or ""
         if cap <= 0:
             return [], query_text
 
@@ -397,7 +427,20 @@ class ModeIsolatedCandidateGenerator:
                 merged.append(rr)
 
         if len(merged) < cap:
-            for rid in self.generate_lexical_and_heuristic_candidates(record, focal_idx, mode, cap=cap):
+            lex_cands = (
+                lex_ror_ids
+                if lex_ror_ids is not None
+                else self.generate_lexical_and_heuristic_candidates(
+                    san_rec,
+                    san_idx,
+                    mode,
+                    cap=cap,
+                    sanitized=(san_rec, san_idx),
+                    exclude_resolved_ids=seen,
+                    needed_new=cap - len(merged),
+                )
+            )
+            for rid in lex_cands:
                 if len(merged) >= cap:
                     break
                 rr = resolve_ror(rid, self.active_ids, self.withdrawn)
@@ -447,7 +490,9 @@ class ModeIsolatedCandidateGenerator:
 
         lex_cands = [
             r
-            for r in self.generate_lexical_and_heuristic_candidates(record, focal_idx, mode, cap=48)
+            for r in self.generate_lexical_and_heuristic_candidates(
+                san_rec, san_idx, mode, cap=48, sanitized=(san_rec, san_idx)
+            )
             if r not in gold_set
         ]
 

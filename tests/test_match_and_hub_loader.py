@@ -583,6 +583,245 @@ class TestHubLoaderAndPublisher(unittest.TestCase):
                 self.assertIn(ror_nsf, cand_rows[0]["candidates"])
                 self.assertIn(ror_wt, cand_rows[1]["candidates"])
 
+                # Multi-worker (workers=2) vs single-worker (workers=1) exact equivalence
+                multi_inputs = [
+                    "National Science Foundation",
+                    "National Science Foundation",
+                    {"id": "q_struct", "name": "Wellcome Trust", "work_countries": ["GB"]},
+                    {
+                        "record_id": "w_multi",
+                        "funding_statement": "Supported by Wellcome Trust and NSF.",
+                        "assertions": [
+                            {"assertion_idx": 0, "funder_name": "NSF", "award_ids": ["DMS-123"]},
+                            {"assertion_idx": 1, "funder_name": "Wellcome Trust"},
+                        ],
+                        "work_context": {"affiliation_countries": ["US", "GB"]},
+                    },
+                    "",
+                ]
+                with (
+                    match.FunderMatcher(
+                        records_dir=rec_dir,
+                        lookups_dir=lookups_dir,
+                        retriever="mock/ret",
+                        set_model="mock/set",
+                        workers=1,
+                    ) as fm1,
+                    match.FunderMatcher(
+                        records_dir=rec_dir,
+                        lookups_dir=lookups_dir,
+                        retriever="mock/ret",
+                        set_model="mock/set",
+                        workers=2,
+                    ) as fm2,
+                ):
+                    self.assertEqual(fm1.candidates(multi_inputs), fm2.candidates(multi_inputs))
+                    self.assertEqual(fm1.match(multi_inputs), fm2.match(multi_inputs))
+
+                in_multi = os.path.join(tmp, "multi_in.jsonl")
+                out_w1 = os.path.join(tmp, "out_w1.jsonl")
+                out_w2 = os.path.join(tmp, "out_w2.jsonl")
+                with open(in_multi, "w", encoding="utf-8") as f:
+                    for i_row, item in enumerate(multi_inputs):
+                        row = {"id": f"r{i_row}", "text": item} if isinstance(item, str) else item
+                        f.write(json.dumps(row) + "\n")
+                for workers_n, out_p in ((1, out_w1), (2, out_w2)):
+                    match.main(
+                        [
+                            "run",
+                            "--input",
+                            in_multi,
+                            "--records",
+                            rec_dir,
+                            "--lookups",
+                            lookups_dir,
+                            "--retriever",
+                            "mock/ret",
+                            "--set-model",
+                            "mock/set",
+                            "--out",
+                            out_p,
+                            "--chunk-size",
+                            "2",
+                            "--workers",
+                            str(workers_n),
+                        ]
+                    )
+                with open(out_w1, encoding="utf-8") as f1, open(out_w2, encoding="utf-8") as f2:
+                    self.assertEqual(f1.read(), f2.read())
+
+    def test_vectorized_set_matcher_numerical_equivalence(self) -> None:
+        import contextlib
+        import numpy as np
+
+        class _FakeTensor:
+            def __init__(self, arr):
+                self.arr = np.asarray(arr)
+                self.device = types.SimpleNamespace(type="cpu")
+
+            @property
+            def shape(self):
+                return self.arr.shape
+
+            def __getitem__(self, idx):
+                if isinstance(idx, _FakeTensor):
+                    idx = idx.arr
+                return _FakeTensor(self.arr[idx])
+
+            def __setitem__(self, idx, val):
+                self.arr[idx] = val.arr if isinstance(val, _FakeTensor) else val
+
+            def __eq__(self, other):
+                return _FakeTensor(self.arr == other)
+
+            def float(self):
+                return _FakeTensor(self.arr.astype(np.float32))
+
+            def cpu(self):
+                return self
+
+            def numpy(self):
+                return self.arr
+
+            def tolist(self):
+                return self.arr.tolist()
+
+            def to(self, *_a, **_kw):
+                return self
+
+            def pin_memory(self):
+                return self
+
+        class _FakeTorch:
+            long = np.int64
+            float32 = np.float32
+            bfloat16 = np.float32
+
+            @staticmethod
+            def device(name):
+                return types.SimpleNamespace(type=str(name).split(":")[0])
+
+            @staticmethod
+            def full(shape, fill_value, dtype=None):
+                return _FakeTensor(np.full(shape, fill_value, dtype=dtype or np.int64))
+
+            @staticmethod
+            def zeros(shape, dtype=None):
+                return _FakeTensor(np.zeros(shape, dtype=dtype or np.float32))
+
+            @staticmethod
+            def tensor(data, dtype=None):
+                return _FakeTensor(np.array(data, dtype=dtype))
+
+            @staticmethod
+            def from_numpy(arr):
+                return _FakeTensor(arr)
+
+            @staticmethod
+            def cat(tensors):
+                return _FakeTensor(np.concatenate([t.arr for t in tensors]))
+
+            @staticmethod
+            @contextlib.contextmanager
+            def autocast(**_kw):
+                yield
+
+        records = {
+            "https://ror.org/01": "alpha card",
+            "https://ror.org/02": "beta card",
+            "https://ror.org/03": "gamma card",
+            "https://ror.org/04": "delta card",
+        }
+        logit_map = {
+            "https://ror.org/01": -100.0,
+            "https://ror.org/02": 0.0,
+            "https://ror.org/03": 100.0,
+            "https://ror.org/04": 0.345678,
+        }
+        items = [
+            ("[TARGET] name: alpha", ["https://ror.org/01", "https://ror.org/02", "https://ror.org/03", "https://ror.org/04"]),
+            ("[TARGET] name: empty", []),
+            ("[TARGET] name: beta ; award: 123", ["https://ror.org/04", "https://ror.org/01"]),
+            ("[TARGET] name: gamma [SIBLINGS] name: alpha [WORK] cc: US", ["https://ror.org/03", "https://ror.org/02"]),
+            ("[TARGET] name: delta [STATEMENT] Funded by delta.", ["https://ror.org/02", "https://ror.org/04", "https://ror.org/03"]),
+        ]
+
+        class _DeterministicModel:
+            def __init__(self, packer):
+                self.packer = packer
+                self.tok_to_logit = {tuple(packer.ctok[rid]): val for rid, val in logit_map.items()}
+
+            def eval(self):
+                return self
+
+            def __call__(self, ids, mask, seg, n):
+                bsz = ids.shape[0]
+                out = np.zeros((bsz, n), dtype=np.float32)
+                for b in range(bsz):
+                    for c_idx in range(n):
+                        c_toks = tuple(ids.arr[b][seg.arr[b] == c_idx].tolist())
+                        if c_toks:
+                            out[b, c_idx] = self.tok_to_logit[c_toks]
+                return _FakeTensor(out)
+
+            def forward_packed(self, ids, cand, cnt, cu, m):
+                n_cands = len(cnt.arr)
+                out = np.zeros(n_cands, dtype=np.float32)
+                for c_idx in range(n_cands):
+                    c_toks = tuple(ids.arr[cand.arr == c_idx].tolist())
+                    out[c_idx] = self.tok_to_logit[c_toks]
+                return _FakeTensor(out)
+
+        packer = hub_set_model.Packer(_MiniTokenizer(), records)
+        cfg = {
+            "threshold": 0.5,
+            "calibration": {"a": 0.664967, "b": -0.143727},
+            "calibration_by_mode": {
+                "mode1": {"a": 0.707231, "b": -0.05199},
+                "contextual": {"a": 0.65002, "b": -0.191547},
+            },
+        }
+        sm = hub_set_model.SetMatcher.__new__(hub_set_model.SetMatcher)
+        sm.cfg = cfg
+        sm.device = _FakeTorch.device("cpu")
+        sm.packer = packer
+        sm.model = _DeterministicModel(packer)
+
+        # Scalar reference matching original round(v, 4) + calibrate(z, a, b)
+        ref_scores = [[round(logit_map[rid], 4) for rid in cands] for _, cands in items]
+        ref_probs = []
+        for (q_text, cands), zz in zip(items, ref_scores):
+            a, b = hub_set_model.resolve_query_calibration(cfg, q_text)
+            ref_probs.append([(rid, hub_set_model.calibrate(v, a, b)) for rid, v in zip(cands, zz)])
+        ref_preds = [[(rid, p) for rid, p in row if p >= 0.5] for row in ref_probs]
+
+        with mock.patch.object(hub_set_model, "torch", _FakeTorch):
+            for is_packed in (False, True):
+                sm.packed = is_packed
+                got_scores = sm.scores(items, batch_size=2, batch_tokens=64)
+                got_probs = sm.probabilities(items, batch_size=2, batch_tokens=64)
+                got_preds = sm.predict(items, batch_size=2, batch_tokens=64)
+
+                self.assertEqual(got_scores, ref_scores)
+                self.assertEqual(len(got_probs), len(ref_probs))
+                for got_row, ref_row in zip(got_probs, ref_probs):
+                    self.assertEqual([r for r, _ in got_row], [r for r, _ in ref_row])
+                    for (_, gp), (_, rp) in zip(got_row, ref_row):
+                        self.assertIsInstance(gp, float)
+                        self.assertAlmostEqual(gp, rp, places=6)
+                self.assertEqual(len(got_preds), len(ref_preds))
+                for got_row, ref_row in zip(got_preds, ref_preds):
+                    self.assertEqual([r for r, _ in got_row], [r for r, _ in ref_row])
+                    for (_, gp), (_, rp) in zip(got_row, ref_row):
+                        self.assertIsInstance(gp, float)
+                        self.assertAlmostEqual(gp, rp, places=6)
+
+    def test_docs_inference_prose_clean(self) -> None:
+        doc_path = os.path.join(ROOT_DIR, "docs", "inference.md")
+        with open(doc_path, encoding="utf-8") as f:
+            doc_text = f.read()
+        phm.validate_readme_prose(doc_text, "docs/inference.md")
+
 
 if __name__ == "__main__":
     unittest.main()
