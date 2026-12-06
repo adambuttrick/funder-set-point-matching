@@ -1710,6 +1710,7 @@ def _load_extra_works_and_focals(
     cand_by_key=None,
     blocked_fundrefs=frozenset(),
     include_candidates=True,
+    limit=0,
 ):
     """Merge extra works (and optional minimal-pair works) into `works`, `focals`, and `cand_by_key`."""
     paths = [p for p in (extra_paths or []) if p]
@@ -1722,7 +1723,7 @@ def _load_extra_works_and_focals(
     dl = _try_import_data_loader()
 
     for path in paths:
-        for raw_idx, raw in enumerate(read_jsonl_auto(path)):
+        for raw_idx, raw in enumerate(read_jsonl_auto(path, limit=limit)):
             if isinstance(raw.get("assertions"), list):
                 rid = str(raw["record_id"])
                 src_hint = str(raw.get("source") or raw.get("src") or "").lower()
@@ -2005,6 +2006,7 @@ def cmd_train_fold(args):
         cand_by_key=cand_by_key,
         blocked_fundrefs=blocked_fundrefs,
         include_candidates=True,
+        limit=args.limit,
     )
 
     pre_quarantined_count = 0
@@ -2820,6 +2822,7 @@ def cmd_train_final(args):
         cand_by_key=cand_by_key,
         blocked_fundrefs=blocked_fundrefs,
         include_candidates=True,
+        limit=args.limit,
     )
 
     cleaned_focals = []
