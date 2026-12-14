@@ -623,7 +623,8 @@ class TestFastFitEndToEndCPU(unittest.TestCase):
 
             def _track_lex(*a, **kw):
                 order_log.append("pre_cuda_lex")
-                self.assertFalse(torch.cuda.is_initialized())
+                self.assertEqual(order_log, ["pre_cuda_lex"])
+                self.assertEqual(torch.cuda.is_initialized(), cuda_init_before)
                 return orig_lex(*a, **kw)
 
             def _track_open(*a, **kw):
@@ -670,6 +671,7 @@ class TestFastFitEndToEndCPU(unittest.TestCase):
                 mock.patch.object(fast_fit, "_open_raw_index", side_effect=_track_open),
                 mock.patch.object(fast_fit, "_build_aligned_chunks", side_effect=_track_chunks),
             ):
+                cuda_init_before = torch.cuda.is_initialized()
                 summary = fast_fit.main(cli_args)
 
             # Pre-CUDA lexical pool ran strictly before opening the interaction index, and tokens stayed pageable on CPU.

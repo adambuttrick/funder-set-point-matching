@@ -1019,6 +1019,8 @@ class TestHubLoaderAndPublisher(unittest.TestCase):
                     bg_release.wait(timeout=10.0)
                     return orig_solve(self_fm, plan, abort_event=abort_event)
 
+                t_abort: list[float | None] = [None]
+
                 class _FailingSetMatcher:
                     @classmethod
                     def from_pretrained(cls, *_a, **_kw):
@@ -1026,6 +1028,7 @@ class TestHubLoaderAndPublisher(unittest.TestCase):
 
                     def predict(self, pairs, batch_size=32, batch_tokens=65536):
                         bg_entered.wait(timeout=2.0)
+                        t_abort[0] = time.perf_counter()
                         raise RuntimeError("CUDA OOM")
 
                 in_abort = os.path.join(tmp, "abort_in.txt")
@@ -1038,7 +1041,6 @@ class TestHubLoaderAndPublisher(unittest.TestCase):
                         mock.patch.object(match, "SetMatcher", _FailingSetMatcher),
                         mock.patch.object(match.FunderMatcher, "_solve_lex_tasks", _blocking_solve),
                     ):
-                        t_start = time.perf_counter()
                         with self.assertRaisesRegex(RuntimeError, "CUDA OOM"):
                             match.main(
                                 [
@@ -1061,8 +1063,8 @@ class TestHubLoaderAndPublisher(unittest.TestCase):
                                     "2",
                                 ]
                             )
-                        elapsed = time.perf_counter() - t_start
-                        self.assertLess(elapsed, 2.0)
+                        self.assertIsNotNone(t_abort[0])
+                        self.assertLess(time.perf_counter() - t_abort[0], 2.0)
                 finally:
                     bg_release.set()
 

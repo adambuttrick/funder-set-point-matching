@@ -268,6 +268,7 @@ raise RuntimeError(f"Unexpected shim invocation: {{sys.argv}}")
                 WORKERS="2",
                 NUM_FOLDS="2",
             )
+            base_env.pop("RUN_TESTS", None)
 
             # 1. stage1.sh
             r1 = subprocess.run(
