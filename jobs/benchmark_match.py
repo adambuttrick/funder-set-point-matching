@@ -912,11 +912,27 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--skip-shard-parity", action="store_true")
     ap.add_argument("--skip-dedup-benchmark", action="store_true")
     ap.add_argument("--prob-tol", type=float, default=1e-3)
+    ap.add_argument(
+        "--dedup-prob-tol",
+        type=float,
+        default=None,
+        help="Cross-chunk dedup probability tolerance for bf16 batch-size shifts (default: 0.02 with --fast, else --prob-tol)",
+    )
     ap.add_argument("--shard-prob-tol", type=float, default=0.35)
     ap.add_argument("--min-shard-decision-agreement", type=float, default=0.998)
     ap.add_argument("--json-out", default=None, help="Optional path to write structured JSON report")
     ap.set_defaults(_default_root=root)
     return ap
+
+
+def _resolve_dedup_prob_tol(args: argparse.Namespace, argv: list[str] | None, *, use_fast: bool) -> float:
+    """Resolve dedup-cache probability tolerance, accounting for bf16 batch-size shifts in fast mode."""
+    if args.dedup_prob_tol is not None:
+        return float(args.dedup_prob_tol)
+    eff_argv = sys.argv[1:] if argv is None else argv
+    if any(tok == "--prob-tol" or tok.startswith("--prob-tol=") for tok in eff_argv):
+        return float(args.prob_tol)
+    return 0.02 if use_fast else float(args.prob_tol)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1081,6 +1097,7 @@ def main(argv: list[str] | None = None) -> int:
             single_match_args = [*single_match_args, "--fast-cache", tmp_cache]
             shard_match_args = [*shard_match_args, "--fast-cache", tmp_cache]
         if not a.skip_dedup_benchmark and mode1_rows:
+            dedup_tol = _resolve_dedup_prob_tol(a, argv, use_fast=use_fast)
             corpus_rows = build_repeated_corpus(mode1_rows, mode1_weights, size=a.corpus_size, seed=a.seed)
             report["mode1_corpus_dedup_cache"] = measure_dedup_cache_corpus(
                 corpus_rows,
@@ -1088,7 +1105,7 @@ def main(argv: list[str] | None = None) -> int:
                 chunk_size=a.corpus_chunk_size,
                 dedup_cache=a.dedup_cache,
                 work_dir=tmp_dir,
-                prob_tol=a.prob_tol,
+                prob_tol=dedup_tol,
             )
 
         if not a.skip_shard_parity and parity_items:

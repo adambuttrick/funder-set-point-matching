@@ -1161,6 +1161,13 @@ raise SystemExit(f"Unexpected call: {{sys.argv}}")
         self.assertTrue(b_args.fast)
         self.assertEqual(b_args.fast_model, str(env["bundle_dir"]))
         self.assertTrue(b_args.quantize_index)
+        self.assertAlmostEqual(bench._resolve_dedup_prob_tol(b_args, ["--fast"], use_fast=True), 0.02)
+        b_def = bench.build_parser().parse_args([])
+        self.assertAlmostEqual(bench._resolve_dedup_prob_tol(b_def, [], use_fast=False), 1e-3)
+        b_ovr = bench.build_parser().parse_args(["--fast", "--prob-tol", "0.0005"])
+        self.assertAlmostEqual(bench._resolve_dedup_prob_tol(b_ovr, ["--fast", "--prob-tol", "0.0005"], use_fast=True), 0.0005)
+        b_ded = bench.build_parser().parse_args(["--fast", "--dedup-prob-tol", "0.01"])
+        self.assertAlmostEqual(bench._resolve_dedup_prob_tol(b_ded, ["--fast", "--dedup-prob-tol", "0.01"], use_fast=True), 0.01)
         cli_fast = bench._build_match_cli_args(
             records_dir=str(env["ror_dir"]), lookups_dir=str(env["lookups_dir"]),
             retriever="r", set_model="s", record_vectors="v", dense_k=32, cap=48, seed=1363,
