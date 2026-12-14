@@ -280,6 +280,6 @@ PY
 run_preflight_tests() {
     if [ "${RUN_TESTS:-0}" = 1 ]; then
         log "== pre-flight unittest suite"
-        (cd "$CODE" && run "$PY" -m unittest discover -s tests -v)
+        (cd "$CODE" && run env -u ROOT_DIR -u RUN_DIR -u RUN_ID -u BUCKET_ROOT -u STAGE_LOCAL "$PY" -m unittest discover -s tests -v)
     fi
 }
