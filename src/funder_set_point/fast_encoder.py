@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections import OrderedDict
+import contextlib
 from functools import lru_cache
 import itertools
 import os
@@ -10,6 +11,8 @@ import threading
 import numpy as np
 import torch
 import torch.nn.functional as F
+
+from funder_set_point.hub_set_model import cuda_amp_dtype
 
 _DISALLOWED_POOLING_MODES = (
     "pooling_mode_cls_token",
@@ -154,7 +157,7 @@ def _can_use_unpadded_xlmr(model, device: torch.device, packed: bool) -> bool:
     ):
         return False
     w_dtype, w_dev = emb.word_embeddings.weight.dtype, emb.word_embeddings.weight.device
-    if w_dtype not in (torch.float16, torch.bfloat16) or (w_dev.type == "cuda" and w_dev != dev):
+    if w_dtype not in (torch.float16, torch.bfloat16) or w_dev != dev:
         return False
     for layer in enc.layer:
         sa = getattr(getattr(layer, "attention", None), "self", None)
@@ -228,6 +231,7 @@ def _encode_unpadded_xlmr(
     device, dtype, dim = pooled.device, pooled.dtype, pooled.shape[1]
     padding_idx = auto.embeddings.padding_idx
     t_range = torch.arange(token_limit, device=device)[None, :]
+    proj_w = projection.float() * (dim ** -0.5)
     lengths_list = lengths.tolist()
     batches, cur, cur_tokens = [], [], 0
     for idx in order.tolist():
@@ -293,16 +297,15 @@ def _encode_unpadded_xlmr(
         has_tok = t_range < counts[:, None]
 
         token_ids[dest] = flat_ids[src_idx].to(token_ids.dtype).masked_fill(~has_tok, -1)
-        h = x if x.dtype == dtype else x.to(dtype)
         if total_tokens <= tok_sentinel:
-            proj = F.normalize(h @ projection, dim=-1, eps=1e-6)
+            proj = F.normalize(x.float() @ proj_w, dim=-1, eps=1e-6).to(dtype)
             vectors[dest] = proj[src_idx].masked_fill(~has_tok.unsqueeze(-1), 0)
             del proj
         else:
-            vectors[dest] = F.normalize(h[src_idx] @ projection, dim=-1, eps=1e-6).masked_fill(~has_tok.unsqueeze(-1), 0)
+            vectors[dest] = F.normalize(x[src_idx].float() @ proj_w, dim=-1, eps=1e-6).to(dtype).masked_fill(~has_tok.unsqueeze(-1), 0)
         if token_layer is not None and contextual is not None and layer_tokens is not None:
             contextual[dest] = layer_tokens[src_idx].to(dtype).masked_fill(~has_tok.unsqueeze(-1), 0)
-        del x, h, layer_tokens
+        del x, layer_tokens
 
 
 @lru_cache(maxsize=16)
@@ -368,7 +371,7 @@ def encode_interactions(
     tokens = tok(strings, truncation="longest_first", max_length=max_length, return_attention_mask=False)["input_ids"]
     lengths = np.array([len(t) for t in tokens], dtype=np.int64)
     order = np.argsort(-lengths, kind="stable")
-    projection = _projection(dim, device, dtype, out_dim=128)
+    projection = _projection(dim, device, torch.float32, out_dim=128)
     special_ids = tuple(getattr(tok, "all_special_ids", ()) or ())
 
     use_packed = (os.environ.get("FUNDER_E5_PACKED", "1") != "0") if packed is None else bool(packed)
@@ -390,6 +393,8 @@ def encode_interactions(
         else None
     )
     pad_id = tok.pad_token_id if tok.pad_token_id is not None else 0
+    proj_w = projection.float() * (dim ** -0.5)
+    amp_dtype = cuda_amp_dtype(device) if device.type == "cuda" else torch.float32
     try:
         start, step = 0, 0
         while start < n:
@@ -404,7 +409,9 @@ def encode_interactions(
             ids_t, lens_t, dest = _to_device((ids_np, lengths[part], part), device, step)
             step += 1
             pos = torch.arange(width, device=device)[None, :]
-            features = model({"input_ids": ids_t, "attention_mask": (pos < lens_t[:, None]).to(torch.int64)})
+            amp_ctx = torch.autocast(device_type="cuda", dtype=amp_dtype) if device.type == "cuda" else contextlib.nullcontext()
+            with amp_ctx:
+                features = model({"input_ids": ids_t, "attention_mask": (pos < lens_t[:, None]).to(torch.int64)})
             pooled[dest] = F.normalize(features["sentence_embedding"].float(), dim=1).to(dtype)
             h = features["token_embeddings"].to(dtype)
 
@@ -422,7 +429,7 @@ def encode_interactions(
             has_tok = t_range < counts
             token_ids[dest] = ids_t.gather(1, src_idx).to(token_ids.dtype).masked_fill(~has_tok, -1)
             gather_idx = src_idx.unsqueeze(-1).expand(-1, -1, dim)
-            vectors[dest] = F.normalize(h.gather(1, gather_idx) @ projection, dim=-1, eps=1e-6).masked_fill(~has_tok.unsqueeze(-1), 0)
+            vectors[dest] = F.normalize(h.gather(1, gather_idx).float() @ proj_w, dim=-1, eps=1e-6).to(dtype).masked_fill(~has_tok.unsqueeze(-1), 0)
             if eff_layer is not None and contextual is not None:
                 contextual[dest] = capture.pop().to(dtype).gather(1, gather_idx).masked_fill(~has_tok.unsqueeze(-1), 0)
             del features, h

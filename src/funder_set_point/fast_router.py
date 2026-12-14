@@ -16,6 +16,7 @@ from safetensors import safe_open
 from funder_set_point.data_loader import deterministic_shuffle_candidates
 from funder_set_point.fast_features import QueryRoutingMeta
 from funder_set_point.fast_scorer import _save_safetensors_atomic
+from funder_set_point.records import resolve_ror
 
 FAST_ROUTER_SCHEMA = "funder-review-benefit-v1"
 FAST_REVIEWER_SCHEMA = "funder-mmbert-reviewer-v1"
@@ -82,6 +83,37 @@ def _swap_into_tail(selected: list[int], selected_set: set[int], protected: set[
     return False
 
 
+def summarize_router_telemetry(
+    widths: list[int] | np.ndarray,
+    shortlist_lens: list[int] | np.ndarray,
+    elapsed_seconds: float,
+    *,
+    short_width: int = 4,
+    wide_width: int = 8,
+) -> dict[str, int | float]:
+    """Summarize per-query routing widths, shortlist lengths, and throughput."""
+    w_arr = np.asarray(widths, dtype=np.int64).reshape(-1)
+    sl_arr = np.asarray(shortlist_lens, dtype=np.int64).reshape(-1)
+    if w_arr.size != sl_arr.size:
+        raise ValueError(f"widths ({w_arr.size}) and shortlist_lens ({sl_arr.size}) must have equal length")
+    n_q = int(w_arr.size)
+    short_w, wide_w = int(short_width), int(wide_width)
+    m4_mask = (w_arr == 4) | ((short_w != wide_w) & (w_arr == short_w))
+    m8_mask = (~m4_mask) & ((w_arr == 8) | ((w_arr == wide_w) & (w_arr > 0)))
+    m4_q = int(m4_mask.sum())
+    m8_q = int(m8_mask.sum())
+    elapsed = max(float(elapsed_seconds), 1e-9)
+    return {
+        "n_queries": n_q,
+        "m4_queries": m4_q,
+        "m8_queries": m8_q,
+        "m4_fraction": round(m4_q / n_q, 6) if n_q else 0.0,
+        "mean_shortlist_width": round(float(sl_arr.sum()) / n_q, 4) if n_q else 0.0,
+        "elapsed_seconds": round(elapsed, 4),
+        "queries_per_second": round(n_q / elapsed, 2) if n_q else 0.0,
+    }
+
+
 class FunderBenefitRouter:
     """Select per-query review widths (`M in {4, 8}`) and assemble twin/parent-child-preserving shortlists."""
 
@@ -120,17 +152,54 @@ class FunderBenefitRouter:
 
     def assemble_shortlist(
         self, cands_48: list[str], probs_row: np.ndarray, width: int, meta: QueryRoutingMeta,
-        query_text: str, *, gen=None, parent_child_lookup=None, seed: int = 1363,
+        query_text: str, *, gen=None, parent_child_lookup=None,
+        valid_mask_row: np.ndarray | None = None, seed: int = 1363,
     ) -> list[str]:
         """Assemble a deterministically shuffled shortlist retaining homonym twins and compound relatives."""
-        n = len(cands_48)
+        p = np.asarray(probs_row[:len(cands_48)], dtype=np.float64)
+        n = int(p.size)
         if n == 0 or width <= 0:
             return []
         eff_gen = gen if gen is not None else parent_child_lookup
-        p = np.asarray(probs_row[:n], dtype=np.float64)
-        order = np.argsort(-p, kind="mergesort").tolist()
-        k_keep = min(int(width), n)
+        idx_by_id = getattr(eff_gen, "idx_by_id", None) if eff_gen is not None else None
+        ror_ids_arr = getattr(eff_gen, "ror_ids", None) if eff_gen is not None else None
+        active_ids = getattr(eff_gen, "active_ids", None) if eff_gen is not None else None
+        withdrawn = getattr(eff_gen, "withdrawn", None) if eff_gen is not None else None
+        pnorm_arr = getattr(eff_gen, "primary_norm_id", None) if eff_gen is not None else None
+        v_mask = np.asarray(valid_mask_row[:n], dtype=bool) if valid_mask_row is not None else None
 
+        def _resolve_slot(rid: str) -> tuple[int | None, str | None]:
+            if not isinstance(idx_by_id, dict):
+                return None, rid
+            idx = idx_by_id.get(rid)
+            rr = rid
+            if idx is None and active_ids is not None and withdrawn is not None:
+                rr = resolve_ror(rid, active_ids, withdrawn)
+                idx = idx_by_id.get(rr) if rr else None
+            if idx is None:
+                return None, None
+            canon = ror_ids_arr[idx] if (ror_ids_arr is not None and 0 <= idx < len(ror_ids_arr)) else rr
+            return idx, canon
+
+        raw_order = np.argsort(-p, kind="mergesort").tolist()
+        order: list[int] = []
+        seen_canon: set[str] = set()
+        canon_by_slot: dict[int, str] = {}
+        idx_by_slot: dict[int, int | None] = {}
+        for slot in raw_order:
+            if v_mask is not None and (slot >= v_mask.size or not v_mask[slot]):
+                continue
+            idx, canon = _resolve_slot(cands_48[slot])
+            if canon is None or canon in seen_canon:
+                continue
+            seen_canon.add(canon)
+            canon_by_slot[slot] = canon
+            idx_by_slot[slot] = idx
+            order.append(slot)
+        if not order:
+            return []
+
+        k_keep = min(int(width), len(order))
         selected: list[int] = list(order[:k_keep])
         selected_set = set(selected)
         extra_keep = self.policy.extra_prob_keep
@@ -144,9 +213,7 @@ class FunderBenefitRouter:
 
         g0 = meta.cand_group_ids[top0] if top0 < len(meta.cand_group_ids) else 0
         lin0 = meta.cand_lineage_ids[top0] if top0 < len(meta.cand_lineage_ids) else -1
-        idx_by_id = getattr(eff_gen, "idx_by_id", None) if eff_gen is not None else None
-        pnorm_arr = getattr(eff_gen, "primary_norm_id", None) if eff_gen is not None else None
-        idx0 = idx_by_id.get(cands_48[top0]) if isinstance(idx_by_id, dict) else None
+        idx0 = idx_by_slot[top0]
         pnorm0 = int(pnorm_arr[idx0]) if (idx0 is not None and pnorm_arr is not None) else -1
 
         def _is_twin(slot: int) -> bool:
@@ -158,25 +225,41 @@ class FunderBenefitRouter:
             g_s = meta.cand_group_ids[slot] if slot < len(meta.cand_group_ids) else 0
             if g0 > 0 and g_s == g0:
                 return True
-            if pnorm0 >= 0 and isinstance(idx_by_id, dict) and pnorm_arr is not None:
-                idx_s = idx_by_id.get(cands_48[slot])
+            if pnorm0 >= 0 and pnorm_arr is not None:
+                idx_s = idx_by_slot[slot]
                 if idx_s is not None and int(pnorm_arr[idx_s]) == pnorm0:
                     return True
             return False
 
         # Competitor-twin guarantee: keep at least 1 (or 2 when shortlist >= 6) distinct-lineage homonym twin.
         if g0 > 0 or pnorm0 >= 0:
-            existing_twins = [s for s in selected if _is_twin(s)]
-            if existing_twins:
-                protected.add(existing_twins[0])
-            else:
-                want_twins = 2 if len(selected) >= 6 else 1
+            want_twins = 2 if len(selected) >= 6 else 1
+            existing_twins: list[int] = []
+            twin_lins: set[int] = {lin0} if lin0 >= 0 else set()
+            for s in selected:
+                if _is_twin(s):
+                    lin_s = meta.cand_lineage_ids[s] if s < len(meta.cand_lineage_ids) else -1
+                    if lin_s < 0 or lin_s not in twin_lins:
+                        existing_twins.append(s)
+                        if lin_s >= 0:
+                            twin_lins.add(lin_s)
+                        if len(existing_twins) >= want_twins:
+                            break
+            for s in existing_twins[:want_twins]:
+                protected.add(s)
+            need = want_twins - len(existing_twins)
+            if need > 0:
                 added = 0
                 for slot in order:
                     if slot not in selected_set and _is_twin(slot):
+                        lin_s = meta.cand_lineage_ids[slot] if slot < len(meta.cand_lineage_ids) else -1
+                        if lin_s >= 0 and lin_s in twin_lins:
+                            continue
                         if _swap_into_tail(selected, selected_set, protected, slot):
+                            if lin_s >= 0:
+                                twin_lins.add(lin_s)
                             added += 1
-                            if added >= want_twins:
+                            if added >= need:
                                 break
 
         # Compound parent/child guarantee: keep highest-scoring grounded parent/child of top0.
@@ -186,20 +269,23 @@ class FunderBenefitRouter:
             if parent_of is not None and child_of is not None:
                 rel_idxs = set(parent_of[idx0]) | set(child_of[idx0])
                 if rel_idxs:
+                    has_rel = False
                     for s in selected:
-                        idx_s = idx_by_id.get(cands_48[s])
+                        idx_s = idx_by_slot[s]
                         if idx_s in rel_idxs and (s < len(meta.cand_lex_hit) and meta.cand_lex_hit[s]):
                             protected.add(s)
-                    for slot in order:
-                        if slot in selected_set:
-                            continue
-                        if slot < len(meta.cand_lex_hit) and meta.cand_lex_hit[slot]:
-                            idx_s = idx_by_id.get(cands_48[slot])
-                            if idx_s in rel_idxs:
-                                _swap_into_tail(selected, selected_set, protected, slot)
-                                break
+                            has_rel = True
+                    if not has_rel:
+                        for slot in order:
+                            if slot in selected_set:
+                                continue
+                            if slot < len(meta.cand_lex_hit) and meta.cand_lex_hit[slot]:
+                                idx_s = idx_by_slot[slot]
+                                if idx_s in rel_idxs:
+                                    _swap_into_tail(selected, selected_set, protected, slot)
+                                    break
 
-        return deterministic_shuffle_candidates([cands_48[i] for i in selected], query_text, seed=seed)
+        return deterministic_shuffle_candidates([canon_by_slot[i] for i in selected], query_text, seed=seed)
 
     def save(self, path: str | os.PathLike, scorer_sha: str | os.PathLike, reviewer_sha: str | os.PathLike) -> Path:
         meta = {

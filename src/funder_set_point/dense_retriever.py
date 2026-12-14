@@ -192,17 +192,14 @@ def _load_retriever_config_offline(model_name_or_path: str, model_spec: str) -> 
     snap_dir, _ = _hub_cached_snapshot(model_name_or_path)
     if not snap_dir:
         return False, {}
-    with contextlib.suppress(Exception):
-        from huggingface_hub import _CACHED_NO_EXIST, try_to_load_from_cache
-
-        cached = try_to_load_from_cache(model_name_or_path, "retriever_config.json", cache_dir=_hf_cache_dir())
-        if cached is _CACHED_NO_EXIST:
-            return True, {}
-        if isinstance(cached, str) and os.path.isfile(cached):
-            with open(cached, encoding="utf-8") as f:
-                data = json.load(f)
-            if isinstance(data, dict):
-                return True, data
+    cfg_path = os.path.join(snap_dir, "retriever_config.json")
+    if not os.path.isfile(cfg_path):
+        return True, {}
+    with contextlib.suppress(OSError, json.JSONDecodeError):
+        with open(cfg_path, encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict):
+            return True, data
     return False, {}
 
 
@@ -396,22 +393,12 @@ class _TorchHeaderUnpickler(pickle.Unpickler):
         return _StorageStub(saved_id)
 
 
-def _local_model_newer_than(model_name_or_path: str, model_spec: str, ref_mtime_ns: int) -> bool:
-    paths = list(_local_weight_files(model_spec))
-    for p in (
-        os.path.join(model_spec, "config.json"),
-        os.path.join(model_spec, "retriever_config.json"),
-        os.path.join(model_name_or_path, "retriever_config.json"),
-    ):
-        if os.path.isfile(p):
-            paths.append(p)
-    for p in paths:
-        try:
-            if os.stat(p).st_mtime_ns > ref_mtime_ns:
-                return True
-        except OSError:
-            return True
-    return False
+def _is_immutable_hub_commit(commit: object) -> bool:
+    return (
+        isinstance(commit, str)
+        and len(commit) in (40, 64)
+        and all(c in "0123456789abcdefABCDEF" for c in commit)
+    )
 
 
 def verify_vectors_fast(
@@ -490,9 +477,9 @@ def verify_vectors_fast(
                     return None
                 return num_records, dim
 
-            # Without a sidecar, refuse local dirs whose weights/configs are newer than vectors_path
-            # so in-place weight overwrites fall back to _weights_sha256.
-            if is_local and _local_model_newer_than(model_name_or_path, model_spec, vec_stat.st_mtime_ns):
+            # Without an authoritative sidecar, fall back to _DenseRetriever for local dirs
+            # and non-immutable Hub refs rather than minting an unverified .meta.json.
+            if is_local or not _is_immutable_hub_commit(cur_fp.get("commit")):
                 return None
 
             pkl_infos = [
@@ -534,16 +521,6 @@ def verify_vectors_fast(
     except (OSError, zipfile.BadZipFile, EOFError, ValueError, KeyError, json.JSONDecodeError, pickle.UnpicklingError):
         return None
 
-    with contextlib.suppress(OSError):
-        _write_vectors_meta(
-            vectors_path,
-            saved_key,
-            num_records,
-            dim,
-            model_name_or_path,
-            vectors_size=vec_stat.st_size,
-            model_fp=cur_fp,
-        )
     return num_records, dim
 
 

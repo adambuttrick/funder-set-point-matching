@@ -14,11 +14,39 @@ from funder_set_point.candidates import (
     FunderCandidateGenerator, NIH_GRANT_IC_RE, UKRI_GRANT_RE, _ACR_DOT_RE, _ACR_TOKEN_RE,
     _COMPOUND_SPLIT_RE, _FUNDREF_INLINE_RE, _PAREN_RE, _ROR_INLINE_RE, _WORD_RE, segments,
 )
+from funder_set_point.data_loader import _is_blocked_fundref_aid
+from funder_set_point.fast_encoder import dequantize_int8
 from funder_set_point.hub_set_model import is_bare_mode1_query
-from funder_set_point.records import resolve_ror
+from funder_set_point.records import normalize_fundref, resolve_ror
 from funder_set_point.serialize import MODES
 
-F_BASE, F_GRAPH, F_EXTRA = 48, 12, 28
+F_BASE, F_GRAPH = 48, 12
+EX_MODE_OFFSET = 0
+EX_TARGET_CHAR_FRAC = len(MODES)
+EX_IS_COMPOUND = 6
+EX_EXACT_NORM_FULL = 7
+EX_EXACT_NORM_SEG = 8
+EX_EXACT_NORM_LINEAGES = 9
+EX_VARIANT_HIT = 10
+EX_AMBIGUOUS_HIT = 11
+EX_AMBIGUOUS_LINEAGES = 12
+EX_ACR_CASE_HIT = 13
+EX_ACR_LOWER_HIT = 14
+EX_ACR_BUCKET_SIZE = 15
+EX_IDF_COV = 16
+EX_IDF_FULL = 17
+EX_SCHEME_HIT = 18
+EX_GRANT_IC_HIT = 19
+EX_GRANT_UMBRELLA_HIT = 20
+EX_INLINE_ID_HIT = 21
+EX_WORK_AFFIL_ROR_HIT = 22
+EX_CC_MATCH_WORK = 23
+EX_CC_CONFLICT_WORK = 24
+EX_PLACE_OR_STMT_HIT = 25
+EX_SIBLING_HIT = 26
+EX_IS_FUNDER_OR_GOV = 27
+F_EXTRA = EX_IS_FUNDER_OR_GOV + 1
+assert F_EXTRA == 28
 F_TOTAL = F_BASE + F_GRAPH + F_EXTRA
 F_POOLED, F_DENSE_RANK, F_DENSE_RR, F_LEX_RANK, F_LEX_RR, F_REC_EXACT_IDF = 0, 1, 2, 3, 4, 32
 NIH_UMBRELLA_ROR, UKRI_UMBRELLA_ROR = "https://ror.org/01cwqze88", "https://ror.org/001aqnf71"
@@ -173,7 +201,33 @@ def _max_variant_idf_cov(gen: FunderCandidateGenerator, idx: int, tok_ids: set[i
 def _distinct_lineages(gen: FunderCandidateGenerator, idxs) -> int:
     return len({int(gen.lineage_comp_id[i]) for i in idxs}) if idxs else 0
 
-def _query_lookup_sets(gen: FunderCandidateGenerator, parsed: ParsedQuery, nv: str):
+
+def _normalize_blocked_fundrefs(blocked_fundrefs) -> frozenset[str]:
+    if not blocked_fundrefs:
+        return frozenset()
+    out: set[str] = set()
+    for raw in blocked_fundrefs:
+        s = str(raw).strip()
+        if s:
+            out.add(s)
+            if nf := normalize_fundref(s):
+                out.add(nf)
+    return frozenset(out)
+
+
+def _looks_like_acronym(token: str) -> bool:
+    return bool(token) and (
+        sum(c.isupper() for c in token) >= 2
+        or (token[0].isupper() and any(c.isdigit() for c in token))
+    )
+
+
+def _query_lookup_sets(
+    gen: FunderCandidateGenerator,
+    parsed: ParsedQuery,
+    nv: str,
+    blocked_fundrefs: frozenset[str] = frozenset(),
+):
     ex_seg_lin: dict[int, int] = {}
     if parsed.target_str:
         for seg in dict.fromkeys(v for seg in segments(parsed.target_str) for v in ([seg, _PAREN_RE.sub("", seg).strip()] if "(" in seg else [seg]) if v):
@@ -183,15 +237,19 @@ def _query_lookup_sets(gen: FunderCandidateGenerator, parsed: ParsedQuery, nv: s
                     if slin > ex_seg_lin.get(idx_s, 0):
                         ex_seg_lin[idx_s] = slin
 
-    raw_acr = set(_ACR_TOKEN_RE.findall(parsed.target_str)) if parsed.target_str else set()
+    funder_name = parsed.funder_name.strip()
+    raw_acr = set(_ACR_TOKEN_RE.findall(funder_name)) if funder_name else set()
     raw_acr |= {p for t in list(raw_acr) if "-" in t for p in t.split("-") if len(p) >= 2}
-    raw_acr |= {d.replace(".", "") for d in _ACR_DOT_RE.findall(parsed.target_str)} if parsed.target_str else set()
-    short_q = len(parsed.funder_name.split()) <= 5
+    raw_acr |= {d.replace(".", "") for d in _ACR_DOT_RE.findall(funder_name)} if funder_name else set()
+    single_token_name = len(funder_name.split()) == 1
     acr_case_sz, acr_low_sz, acr_multi_groups = {}, {}, []
     for w in sorted(raw_acr):
-        bkt, dst = (gen.acr[w], acr_case_sz) if (w in gen.acr and any(c.isupper() for c in w)) else (
-            (gen.acr_lower[w.lower()], acr_low_sz) if (short_q and len(w) >= 3 and w.lower() in gen.acr_lower) else (None, None)
-        )
+        if _looks_like_acronym(w) and w in gen.acr:
+            bkt, dst = gen.acr[w], acr_case_sz
+        elif single_token_name and 2 <= len(w) <= 10 and w.lower() in gen.acr_lower:
+            bkt, dst = gen.acr_lower[w.lower()], acr_low_sz
+        else:
+            bkt, dst = None, None
         if bkt is not None and dst is not None:
             for i in bkt:
                 dst[i] = max(dst.get(i, 0), len(bkt))
@@ -215,12 +273,18 @@ def _query_lookup_sets(gen: FunderCandidateGenerator, parsed: ParsedQuery, nv: s
     inline_idxs = set()
     if parsed.target_str:
         for m in _FUNDREF_INLINE_RE.findall(parsed.target_str):
-            inline_idxs.update(i for rr in gen._resolve_asserted_id({"type": "fundref", "id": m}) if (i := _resolve_idx(gen, rr)) is not None)
+            entry = {"type": "fundref", "id": m}
+            if _is_blocked_fundref_aid(entry, blocked_fundrefs):
+                continue
+            inline_idxs.update(i for rr in gen._resolve_asserted_id(entry) if (i := _resolve_idx(gen, rr)) is not None)
         inline_idxs.update(i for m in _ROR_INLINE_RE.findall(parsed.target_str) if (i := _resolve_idx(gen, "https://" + m.lower())) is not None)
 
     sib_lin, sib_ccs = set(), set()
     for stok in parsed.sibling_ids:
-        for rr in gen._resolve_asserted_id(_parse_id_entry(stok)):
+        entry = _parse_id_entry(stok)
+        if _is_blocked_fundref_aid(entry, blocked_fundrefs):
+            continue
+        for rr in gen._resolve_asserted_id(entry):
             if (si := _resolve_idx(gen, rr)) is not None:
                 sib_lin.add(int(gen.lineage_comp_id[si]))
                 sib_ccs |= gen.cc_of[si]
@@ -230,6 +294,7 @@ def _query_lookup_sets(gen: FunderCandidateGenerator, parsed: ParsedQuery, nv: s
 def extract_funder_features_batch(
     gen: FunderCandidateGenerator, query_texts: list[str], dense_top32_lists: list[list[str]],
     cands_48_lists: list[list[str]], modes: list[str | None] | None = None, *, cap: int = 48,
+    blocked_fundrefs: frozenset[str] | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, list[QueryRoutingMeta]]:
     """Extract O(cap) permutation-equivariant Funder features, ranks, and routing metadata."""
     bsz = len(query_texts)
@@ -243,6 +308,9 @@ def extract_funder_features_batch(
 
     lin_arr, pnorm_arr, vocab = gen.lineage_comp_id, gen.primary_norm_id, gen.vocab
     mode_seq = modes if modes is not None else [None] * bsz
+    eff_blocked = _normalize_blocked_fundrefs(
+        getattr(gen, "blocked_fundrefs", frozenset()) if blocked_fundrefs is None else blocked_fundrefs
+    )
 
     for b, (q_text, d_list, c_list, mode_in) in enumerate(zip(query_texts, dense_top32_lists, cands_48_lists, mode_seq, strict=True)):
         parsed = parse_serialized_query(q_text, mode=mode_in)
@@ -258,7 +326,9 @@ def extract_funder_features_batch(
         var_idxs = {i for r in gen.variant_to_rors.get(nv, ()) if (i := _resolve_idx(gen, r)) is not None} if nv else set()
         amb_ns = gen.ambiguous_name_rors.get(nv, ()) if nv else ()
         amb_set, amb_lin = set(amb_ns), _distinct_lineages(gen, amb_ns)
-        ex_seg_lin, acr_case_sz, acr_low_sz, acr_multi_groups, scheme_idxs, grant_ic, grant_umb, inline_idxs, sib_lin, sib_ccs = _query_lookup_sets(gen, parsed, nv)
+        ex_seg_lin, acr_case_sz, acr_low_sz, acr_multi_groups, scheme_idxs, grant_ic, grant_umb, inline_idxs, sib_lin, sib_ccs = _query_lookup_sets(
+            gen, parsed, nv, eff_blocked
+        )
         affil_idxs = {i for r in parsed.work_affil_rors if (i := _resolve_idx(gen, r)) is not None}
         target_toks = {vocab[w] for w in gen.tok.tokens(parsed.target_str) if w in vocab} if parsed.target_str else set()
         stmt_toks = {vocab[w] for w in gen.tok.tokens(parsed.statement[:1200]) if w in vocab} if parsed.statement else set()
@@ -273,12 +343,17 @@ def extract_funder_features_batch(
                 if (pn := int(pnorm_arr[idx])) >= 0:
                     pnorm_lin.setdefault(pn, set()).add(int(lin_arr[idx]))
 
+        pool_set = {i for i in pool_idxs if i >= 0}
         homonym_pnorms = {pn for pn, ls in pnorm_lin.items() if len(ls) >= 2}
         q_name_union = ex_full_set | amb_set | var_idxs
         q_name_multi, scheme_multi = _distinct_lineages(gen, q_name_union) >= 2, _distinct_lineages(gen, scheme_idxs) >= 2
+        acr_force_wide = bool(acr_multi_groups) and (
+            parsed.mode == "funder_string"
+            or any(_distinct_lineages(gen, [i for i in bkt if i in pool_set]) >= 2 for bkt in acr_multi_groups)
+        )
         force_wide = bool(
             parsed.mode == "statement_and_assertions" or is_compound or amb_set or ex_full_lin >= 2
-            or _distinct_lineages(gen, var_idxs) >= 2 or acr_multi_groups
+            or _distinct_lineages(gen, var_idxs) >= 2 or acr_force_wide
             or (scheme_idxs and parsed.mode in ("funder_string", "funder_and_award")) or homonym_pnorms
         )
 
@@ -301,18 +376,42 @@ def extract_funder_features_batch(
             stmt_h = (_max_variant_idf_cov(gen, idx, stmt_toks) >= 0.75) if stmt_toks else False
             sib_h = float(int(lin_arr[idx]) in sib_lin or bool(cc_c & sib_ccs))
 
-            extra_feats[b, c_i, parsed.mode_idx] = 1.0
-            extra_feats[b, c_i, 5:28] = (
-                parsed.target_char_frac, float(is_compound), ex_full, ex_seg, math.log1p(ex_lin) if ex_lin else 0.0,
-                var_h, amb_h, math.log1p(amb_lin) if amb_h else 0.0, ac_h, al_h, math.log1p(acr_sz) if acr_sz else 0.0,
-                idf_cov, idf_full, sch_h, gic_h, gumb_h, inl_h, aff_h, cc_match, cc_conf, float(place_h or stmt_h), sib_h, float(gen.is_funder_or_gov[idx]),
-            )
+            row = extra_feats[b, c_i]
+            row[EX_MODE_OFFSET + parsed.mode_idx] = 1.0
+            row[EX_TARGET_CHAR_FRAC] = parsed.target_char_frac
+            row[EX_IS_COMPOUND] = float(is_compound)
+            row[EX_EXACT_NORM_FULL] = ex_full
+            row[EX_EXACT_NORM_SEG] = ex_seg
+            row[EX_EXACT_NORM_LINEAGES] = math.log1p(ex_lin) if ex_lin else 0.0
+            row[EX_VARIANT_HIT] = var_h
+            row[EX_AMBIGUOUS_HIT] = amb_h
+            row[EX_AMBIGUOUS_LINEAGES] = math.log1p(amb_lin) if amb_h else 0.0
+            row[EX_ACR_CASE_HIT] = ac_h
+            row[EX_ACR_LOWER_HIT] = al_h
+            row[EX_ACR_BUCKET_SIZE] = math.log1p(acr_sz) if acr_sz else 0.0
+            row[EX_IDF_COV] = idf_cov
+            row[EX_IDF_FULL] = idf_full
+            row[EX_SCHEME_HIT] = sch_h
+            row[EX_GRANT_IC_HIT] = gic_h
+            row[EX_GRANT_UMBRELLA_HIT] = gumb_h
+            row[EX_INLINE_ID_HIT] = inl_h
+            row[EX_WORK_AFFIL_ROR_HIT] = aff_h
+            row[EX_CC_MATCH_WORK] = cc_match
+            row[EX_CC_CONFLICT_WORK] = cc_conf
+            row[EX_PLACE_OR_STMT_HIT] = float(place_h or stmt_h)
+            row[EX_SIBLING_HIT] = sib_h
+            row[EX_IS_FUNDER_OR_GOV] = float(gen.is_funder_or_gov[idx])
+
             lex_strength = (
                 1.35 * ex_full + 1.15 * ex_seg * (1.0 - ex_full) + 1.30 * var_h + 1.25 * inl_h + 1.10 * gic_h
                 + 0.95 * sch_h + 0.85 * ac_h + 0.65 * al_h * (1.0 - ac_h) + 0.55 * gumb_h
                 + (idf_cov if idf_cov >= 0.5 else 0.0) + 0.25 * idf_full + 0.45 * aff_h + (0.30 if stmt_h else 0.0)
             )
-            lex_hits.append(lex_strength > 0.0)
+            target_lex_hit = bool(
+                ex_full or ex_seg or var_h or amb_h or ac_h or al_h
+                or idf_cov >= 0.65 or sch_h or gic_h or inl_h
+            )
+            lex_hits.append(target_lex_hit)
             if lex_strength > 0.0:
                 lex_scored.append((-round(lex_strength, 6), idx, c_i))
             gid = 1 if (q_name_multi and idx in q_name_union) else next((g_off for g_off, bkt in enumerate(acr_multi_groups, start=2) if idx in bkt), 0)
@@ -376,11 +475,12 @@ def interaction_features(
     qn, rn, qi, ri = qn.clamp_min(1.0), rn.clamp_min(1.0), qi.clamp_min(1e-8), ri.clamp_min(1e-8)
 
     records = rvec.index_select(0, ix)
-    if rvec_scale is not None:
-        sc = rvec_scale.index_select(0, ix) if rvec_scale.ndim >= 1 and rvec_scale.shape[0] == rvec.shape[0] else rvec_scale
-        records = records.to(qvec.dtype) * sc.to(qvec.dtype)
-    elif records.dtype != qvec.dtype:
-        records = records.to(qvec.dtype)
+    sc = (
+        rvec_scale.index_select(0, ix)
+        if rvec_scale is not None and rvec_scale.ndim >= 1 and rvec_scale.shape[0] == rvec.shape[0]
+        else rvec_scale
+    )
+    records = dequantize_int8(records, sc, qvec.dtype)
     pairs = torch.bmm(qvec, records.reshape(b, c * s, -1).transpose(1, 2)).view(b, t, c, s)
     pairs.masked_fill_((~qmask).transpose(1, 2).unsqueeze(-1) | (~rmask).unsqueeze(1), -2.0)
     qmax, rmax = pairs.amax(-1).float(), pairs.amax(1).float()

@@ -13,11 +13,14 @@ import torch.nn.functional as F
 from safetensors import safe_open
 from safetensors.torch import save_file
 
+from funder_set_point.fast_encoder import dequantize_int8
 from funder_set_point.fast_features import F_DENSE_RANK, F_LEX_RANK, F_TOTAL
 from funder_set_point.hub_set_model import cuda_amp_dtype
 
 FAST_SCORER_SCHEMA = "funder-e5-layer8-alignment-v1"
 _SCORER_COMPILE_LOCK = threading.Lock()
+_GATE_AMB_MAX_OFFSET = -2
+_BIG_TIE_KEY = 1 << 60
 
 
 def _save_safetensors_atomic(tensors: dict[str, torch.Tensor], path: str | os.PathLike, metadata: dict[str, str]) -> Path:
@@ -140,15 +143,12 @@ class TokenAlignment(nn.Module):
             r = self.encode(r_raw)
         else:
             r = projected[safe]
-            if projected_scale is not None:
-                sc = (
-                    projected_scale[safe]
-                    if projected_scale.ndim >= 1 and projected_scale.shape[0] == projected.shape[0]
-                    else projected_scale
-                )
-                r = r.to(q.dtype) * sc.to(q.dtype)
-            elif r.dtype != q.dtype:
-                r = r.to(q.dtype)
+            sc = (
+                projected_scale[safe]
+                if projected_scale is not None and projected_scale.ndim >= 1 and projected_scale.shape[0] == projected.shape[0]
+                else projected_scale
+            )
+            r = dequantize_int8(r, sc, q.dtype)
         r = r.masked_fill(~rmask[..., None], 0)
 
         b, c, s, _ = r.shape
@@ -339,7 +339,14 @@ class InteractionScorer(nn.Module):
         std = self.standardized(batch)
         p_rank = p.masked_fill(~valid, -1.0)
         if c >= 2:
-            top, ix = p_rank.topk(2, dim=1)
+            lex_cap = self.model.alignment.lex_cap
+            dense_r = batch.features[..., F_DENSE_RANK].long()
+            lex_r = batch.features[..., F_LEX_RANK].long() if batch.features.shape[-1] > F_LEX_RANK else torch.zeros_like(dense_r)
+            tie_key = (((lex_cap + 1) * dense_r + lex_r) * (1 << 24) + batch.index.clamp_min(0).long()).masked_fill(~valid, _BIG_TIE_KEY)
+            t_ord = tie_key.argsort(dim=1)
+            p_ord = p_rank.gather(1, t_ord).argsort(dim=1, descending=True, stable=True)
+            ix = t_ord.gather(1, p_ord[:, :2])
+            top = p_rank.gather(1, ix)
             feats = std.gather(1, ix[..., None].expand(-1, -1, f_dim)).flatten(1)
             first, second = top[:, 0].clamp_min(0.0), top[:, 1].clamp_min(0.0)
             # Check dense rank 0 rather than slot index 0 so gate inputs stay permutation-invariant.
@@ -362,7 +369,7 @@ class InteractionScorer(nn.Module):
         if not risk:
             return probs, None
         x = self.gate_inputs(batch, logits)
-        return probs, 0.75 * self.gate(x).flatten().sigmoid() + 0.25 * x[:, -2]
+        return probs, 0.75 * self.gate(x).flatten().sigmoid() + 0.25 * x[:, _GATE_AMB_MAX_OFFSET]
 
     @torch.no_grad()
     def score(self, records: torch.Tensor | None, batch: AlignedInputs, risk: bool = False, *, batch_size: int = 512, table=None) -> tuple[torch.Tensor, torch.Tensor | None]:

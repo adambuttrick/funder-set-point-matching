@@ -634,10 +634,22 @@ def packed_scores(model, packer, items, device, batch_tokens=65536):
 
 def is_bare_mode1_query(query_text: str) -> bool:
     """Return True when `query_text` is a bare Mode 1 (`funder_string`) query with no contextual sections."""
-    s = str(query_text or "")
+    s = " ".join(str(query_text or "").split())
     return not any(
         tok in s
-        for tok in (" ; scheme:", " ; award:", " ; title:", " ; id:", "[SIBLINGS]", "[WORK]", "[STATEMENT]")
+        for tok in (
+            " ; scheme:",
+            " ; award:",
+            " ; title:",
+            " ; id:",
+            "[TARGET] scheme:",
+            "[TARGET] award:",
+            "[TARGET] title:",
+            "[TARGET] id:",
+            "[SIBLINGS]",
+            "[WORK]",
+            "[STATEMENT]",
+        )
     )
 
 
