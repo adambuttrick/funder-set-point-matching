@@ -258,8 +258,32 @@ raise RuntimeError(f"Unexpected shim invocation: {{sys.argv}}")
                 f.write(shim_code)
             os.chmod(shim_py, 0o755)
 
+            _job_override_keys = {
+                "AUDIT_ARGS", "AUGMENT", "BASE_WEIGHT_SHARE", "BATCH_SIZE", "BUCKET", "BUCKET_ROOT",
+                "CACHE_FORMAT", "CANDIDATES_DIR", "CARD_MAX_TOKENS", "CLEANED_MANIFEST", "CODE",
+                "CONCURRENCY", "DATASET", "DATASET_DIR", "DEDUP_CACHE", "ENCODE_BATCH_SIZE", "EPOCHS",
+                "EVAL_ARGS", "EVAL_BATCH_SIZE", "EVAL_BATCH_TOKENS", "EVAL_BOOTSTRAP", "EVAL_OUT",
+                "EXTRA_TRAIN_ROWS", "EXTRA_WORKS_JSONL", "FAST", "FAST_ARGS", "FAST_CACHE", "FAST_MODEL",
+                "FAST_MODEL_DIR", "FAST_OUT", "FOLD", "FOLDS", "FORCE", "GRADIENT_CHECKPOINTING", "HF_BIN",
+                "IMAGE", "INIT_MODEL", "INPUT", "MASK_MENTIONS", "MATCH_ARGS", "MAX_TOKENS", "MODE",
+                "MODEL_DIR", "MODEL_REPO", "MODEL_REVISION", "NAMESPACE", "NUM_FOLDS", "OUT", "PARTITION",
+                "POS_WEIGHT", "PRETRAIN_ROWS", "PROCS_PER_GPU", "QUANTIZE_INDEX", "REBUILD_PRETRAIN",
+                "RETRIEVER", "RETRIEVER_BASE", "RETRIEVER_REPO", "RETRIEVER_REV", "ROOT_DIR", "RUN_DIR",
+                "RUN_EVAL", "RUN_ID", "RUN_SCORECARD", "RUN_TESTS", "RUN_WILD", "SCORE_ARGS", "SCORE_PY",
+                "SCORE_TIMEOUT", "SCORES_PATH", "SET_BASE", "SET_MODEL", "SET_MODEL_REPO", "SET_REV",
+                "SHARD", "SHARD_LIST", "SHARDS", "SKIP_IF_DONE", "STAGE_LOCAL", "STAGE_MODE",
+                "STAGE1_ARGS", "STAGE1_DIR", "STAGE2_BATCH_SIZE", "STAGE2_CARD_ID_DROPOUT",
+                "STAGE2_EPOCHS", "STAGE2_FOLD_ARGS", "STAGE2_LOG_EVERY", "STAGE2_LR", "STAGE2A_ARGS",
+                "STAGE2A_BATCH_SIZE", "STAGE2A_CARD_ID_DROPOUT", "STAGE2A_EPOCHS", "STAGE2A_LOG_EVERY",
+                "STAGE2A_LR", "STAGE2A_POS_WEIGHT", "STAGE2A_ROWS", "STAGE2A_WEIGHT_DECAY",
+                "STARTLUX_DECIDE", "STEPS_PER_EPOCH", "TRAIN_FINAL_ARGS", "UNDERLABEL_THRESH",
+                "UPSTREAM_ROOT", "UPSTREAM_STAGE1_DIR", "UPSTREAM_STAGE2_DIR", "UPSTREAM_STAGE2_ROOT",
+                "UPSTREAM_STAGE2A_DIR", "VECTORS", "VLLM_PORT", "VLLM_VENV", "VLLM_VERSION",
+                "WILD_ANNOTATIONS", "WILD_ARGS", "WILD_PERM1", "WILD_WORKS", "WORK", "WORKERS",
+            }
+            clean_outer = {k: v for k, v in os.environ.items() if k not in _job_override_keys}
             base_env = dict(
-                os.environ,
+                clean_outer,
                 CODE=ROOT_DIR,
                 DATASET_DIR=dataset_dir,
                 BUCKET_ROOT=bucket_root,
@@ -268,7 +292,6 @@ raise RuntimeError(f"Unexpected shim invocation: {{sys.argv}}")
                 WORKERS="2",
                 NUM_FOLDS="2",
             )
-            base_env.pop("RUN_TESTS", None)
 
             # 1. stage1.sh
             r1 = subprocess.run(
@@ -377,7 +400,8 @@ if len(args) >= 3 and args[0] == "buckets" and args[1] == "cp":
 """
                 )
             os.chmod(fake_hf, 0o755)
-            env = dict(os.environ, HF_BIN=fake_hf)
+            _submit_override_keys = {"BUCKET", "DATASET", "FOLDS", "HF_BIN", "IMAGE", "NAMESPACE", "RUN_ID", "SHARD_LIST", "SHARDS"}
+            env = dict({k: v for k, v in os.environ.items() if k not in _submit_override_keys}, HF_BIN=fake_hf)
 
             res_folds = subprocess.run(
                 ["bash", os.path.join(JOBS_DIR, "submit.sh"), "--folds", "2", "--namespace", "testorg", "stage2_fold", "--flavor", "h200"],
