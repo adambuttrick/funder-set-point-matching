@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# Run funder matching inference on an input file (.txt, .jsonl, or .jsonl.gz).
+# Run funder matching inference on an input file (.txt, .txt.gz, .jsonl, or .jsonl.gz).
 # With multiple GPUs or PROCS_PER_GPU > 1, shards the input via jobs/shards.py.
 #
 # Required environment:
-#   INPUT          Path to input strings (.txt) or JSONL(.GZ) queries/works
+#   INPUT          Path to input strings (.txt/.txt.gz) or JSONL(.GZ) queries/works
 #   OUT            Path to output JSONL file (must not end in .gz so --resume works)
 #
 # Environment overrides:
@@ -22,7 +22,6 @@ source "$(dirname "$0")/lib.sh"
 MODE=${MODE:-run}
 PROCS_PER_GPU=${PROCS_PER_GPU:-1}
 PARTITION=${PARTITION:-hash}
-_caller_dedup_cache=${DEDUP_CACHE-}
 DEDUP_CACHE=${DEDUP_CACHE:-200000}
 
 [[ "$PROCS_PER_GPU" =~ ^[1-9][0-9]*$ ]] || die "PROCS_PER_GPU must be a positive integer (got $PROCS_PER_GPU)"
@@ -74,15 +73,13 @@ match_cmd=(
     --records "$ROOT_DIR/data/ror_records"
     --lookups "$ROOT_DIR/data/lookups"
     --workers "$WORKERS"
+    --dedup-cache "$DEDUP_CACHE"
 )
 if [ "$MODE" != "answer" ]; then
     match_cmd+=(--retriever "$RETRIEVER" --record-vectors "$VECTORS")
 fi
 if [ "$MODE" != "candidates" ]; then
     match_cmd+=(--set-model "$SET_MODEL")
-fi
-if [ -n "$_caller_dedup_cache" ] || grep -q -- '--dedup-cache' "$CODE/src/funder_set_point/match.py" 2>/dev/null; then
-    match_cmd+=(--dedup-cache "$DEDUP_CACHE")
 fi
 if [ "${#match_extra[@]}" -gt 0 ]; then
     match_cmd+=("${match_extra[@]}")
@@ -92,21 +89,74 @@ mkdir -p "$(dirname "$OUT")" "$(dirname "$VECTORS")"
 start=$SECONDS
 
 if [ "$TOTAL_PARTS" -gt 1 ]; then
+    if [ ! -e "$OUT" ] && [ -e "$OUT.parts/plan.json" ]; then
+        run "$PY" "$CODE/jobs/shards.py" \
+            --check-plan \
+            --input "$INPUT" \
+            --out "$OUT" \
+            --gpus "$N_GPUS" \
+            --procs-per-gpu "$PROCS_PER_GPU" \
+            --partition "$PARTITION" \
+            -- "${match_cmd[@]}"
+    fi
     if [ ! -e "$OUT" ] && [ "$MODE" != "answer" ]; then
-        first_gpu=$(awk -F',' '{
-            for (i = 1; i <= NF; i++) {
-                gsub(/^[[:space:]]+|[[:space:]]+$/, "", $i)
-                v = tolower($i)
-                if (v != "" && v != "-1" && v != "none" && v != "nodevfiles") { print $i; exit }
-            }
-            print "0"
-        }' <<< "${CUDA_VISIBLE_DEVICES:-0}")
-        log "== prewarming retriever vectors on GPU $first_gpu"
-        run env CUDA_VISIBLE_DEVICES="$first_gpu" "$PY" -m funder_set_point.match retriever \
-            --records "$ROOT_DIR/data/ror_records" \
-            --lookups "$ROOT_DIR/data/lookups" \
-            --retriever "$RETRIEVER" \
+        prewarm_extra=()
+        _prewarm_has_device=0
+        _idx=0
+        while [ "$_idx" -lt "${#match_extra[@]}" ]; do
+            _arg=${match_extra[$_idx]}
+            case "$_arg" in
+                --retriever-batch-size)
+                    if [ $(( _idx + 1 )) -lt "${#match_extra[@]}" ]; then
+                        prewarm_extra+=("$_arg" "${match_extra[$(( _idx + 1 ))]}")
+                        _idx=$(( _idx + 2 ))
+                        continue
+                    fi
+                    ;;
+                --retriever-batch-size=*)
+                    prewarm_extra+=("$_arg")
+                    ;;
+                --device)
+                    if [ $(( _idx + 1 )) -lt "${#match_extra[@]}" ]; then
+                        prewarm_extra+=("$_arg" "${match_extra[$(( _idx + 1 ))]}")
+                        _prewarm_has_device=1
+                        _idx=$(( _idx + 2 ))
+                        continue
+                    fi
+                    ;;
+                --device=*)
+                    prewarm_extra+=("$_arg")
+                    _prewarm_has_device=1
+                    ;;
+            esac
+            _idx=$(( _idx + 1 ))
+        done
+
+        prewarm_cmd=(
+            "$PY" -m funder_set_point.match retriever
+            --records "$ROOT_DIR/data/ror_records"
+            --lookups "$ROOT_DIR/data/lookups"
+            --retriever "$RETRIEVER"
             --record-vectors "$VECTORS"
+        )
+        if [ "${#prewarm_extra[@]}" -gt 0 ]; then
+            prewarm_cmd+=("${prewarm_extra[@]}")
+        fi
+        if [ "$_prewarm_has_device" -eq 1 ]; then
+            log "== prewarming retriever vectors (caller --device)"
+            run "${prewarm_cmd[@]}"
+        else
+            first_gpu=$(awk -F',' '{
+                for (i = 1; i <= NF; i++) {
+                    gsub(/^[[:space:]]+|[[:space:]]+$/, "", $i)
+                    v = tolower($i)
+                    if (v != "" && v != "-1" && v != "none" && v != "nodevfiles") { print $i; exit }
+                }
+                print "0"
+            }' <<< "${CUDA_VISIBLE_DEVICES:-0}")
+            log "== prewarming retriever vectors on GPU $first_gpu"
+            run env CUDA_VISIBLE_DEVICES="$first_gpu" "${prewarm_cmd[@]}"
+        fi
     fi
     log "== funder_set_point.match $MODE (sharded: gpus=$N_GPUS procs_per_gpu=$PROCS_PER_GPU partition=$PARTITION)"
     run "$PY" "$CODE/jobs/shards.py" \

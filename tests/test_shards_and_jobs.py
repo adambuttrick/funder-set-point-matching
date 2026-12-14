@@ -140,8 +140,10 @@ if should_fail:
 def test_visible_devices_and_cuda_mask_handling(shards):
     assert shards.visible_devices(3, 1, {}) == ["0", "1", "2"]
     assert shards.visible_devices(2, 2, {}) == ["0", "0", "1", "1"]
-    assert shards.visible_devices(2, 2, {"CUDA_VISIBLE_DEVICES": ""}) == ["0", "0", "1", "1"]
-    assert shards.visible_devices(2, 2, {"CUDA_VISIBLE_DEVICES": "  "}) == ["0", "0", "1", "1"]
+    with pytest.raises(SystemExit, match=r"exceeds visible CUDA devices \(0\)"):
+        shards.visible_devices(2, 2, {"CUDA_VISIBLE_DEVICES": ""})
+    with pytest.raises(SystemExit, match=r"exceeds visible CUDA devices \(0\)"):
+        shards.visible_devices(1, 1, {"CUDA_VISIBLE_DEVICES": "  "})
     assert shards.visible_devices(2, 2, {"CUDA_VISIBLE_DEVICES": "2,5"}) == ["2", "2", "5", "5"]
     assert shards.visible_devices(2, 2, {"CUDA_VISIBLE_DEVICES": "MIG-a, MIG-b, MIG-c"}) == [
         "MIG-a", "MIG-a", "MIG-b", "MIG-b",
@@ -159,12 +161,12 @@ def test_visible_devices_and_cuda_mask_handling(shards):
 
 
 @pytest.mark.parametrize("partition", ["hash", "contiguous"])
-@pytest.mark.parametrize("fmt", ["txt_crlf_blank", "jsonl", "jsonl.gz"])
+@pytest.mark.parametrize("fmt", ["txt_crlf_blank", "txt_gz_crlf_blank", "jsonl", "jsonl.gz"])
 def test_shards_formats_blank_lines_and_exact_order(shards, tmp_path, monkeypatch, partition, fmt):
     monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
     stub = _make_stub_worker(tmp_path)
 
-    if fmt == "txt_crlf_blank":
+    if fmt in ("txt_crlf_blank", "txt_gz_crlf_blank"):
         raw_lines = [
             "Alpha Foundation",
             "",
@@ -175,9 +177,14 @@ def test_shards_formats_blank_lines_and_exact_order(shards, tmp_path, monkeypatc
             "",
             "Delta Agency",
         ]
-        inp = tmp_path / "input.txt"
         raw = b"".join(s.encode("utf-8") + (b"\r\n" if i % 2 == 0 else b"\n") for i, s in enumerate(raw_lines))
-        inp.write_bytes(raw)
+        if fmt == "txt_crlf_blank":
+            inp = tmp_path / "input.txt"
+            inp.write_bytes(raw)
+        else:
+            inp = tmp_path / "input.txt.gz"
+            with gzip.open(inp, "wb") as gz:
+                gz.write(raw)
         expected = [(str(i), s) for i, s in enumerate(raw_lines)]
     else:
         rows = [
@@ -452,14 +459,34 @@ def test_resume_after_partial_failure_and_plan_validation(shards, tmp_path, monk
     if wipe_work:
         shutil.rmtree(work)
         work.mkdir()
-    else:
-        mtime_before = (work / "in-00.jsonl").stat().st_mtime_ns
 
+    cut_calls = 0
+    orig_cut = shards.cut_hash if partition == "hash" else shards.cut_contiguous
+
+    def _spy_cut(*args, **kwargs):
+        nonlocal cut_calls
+        cut_calls += 1
+        return orig_cut(*args, **kwargs)
+
+    spawned_gpus = []
+    orig_popen = shards.subprocess.Popen
+
+    def _spy_popen(cmd, *args, **kwargs):
+        spawned_gpus.append((kwargs.get("env") or {}).get("CUDA_VISIBLE_DEVICES"))
+        return orig_popen(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(shards, "cut_hash" if partition == "hash" else "cut_contiguous", _spy_cut)
+    monkeypatch.setattr(shards.subprocess, "Popen", _spy_popen)
     shards.main(argv)
+    monkeypatch.setattr(shards, "cut_hash" if partition == "hash" else "cut_contiguous", orig_cut)
+    monkeypatch.setattr(shards.subprocess, "Popen", orig_popen)
 
-    if not wipe_work:
-        assert (work / "in-00.jsonl").stat().st_mtime_ns == mtime_before
+    assert cut_calls == (1 if wipe_work else 0)
+    # Completed shards on GPU 10 skipped spawning worker subprocesses completely.
+    assert spawned_gpus and set(spawned_gpus) == {"11"}
     assert not parts_dir.exists()
+    # Generated files in work_dir and the empty work_dir itself are cleaned up on completion.
+    assert not work.exists()
     out_rows = _read_jsonl(out)
     expected_ids = [f"w{i}:{a}" for i in range(16) for a in (0, 1)]
     assert [r["id"] for r in out_rows] == expected_ids
@@ -467,10 +494,12 @@ def test_resume_after_partial_failure_and_plan_validation(shards, tmp_path, monk
     resumed_entries = _read_jsonl(log_file)[before:]
     assert {e["gpu"] for e in resumed_entries} == {"11"}
 
-    # Complete output exits cleanly without re-running workers.
+    # Complete output exits cleanly BEFORE visible_devices check, even on a CPU node (CUDA_VISIBLE_DEVICES="").
     before_done = len(_read_jsonl(log_file))
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
     shards.main(argv)
     assert len(_read_jsonl(log_file)) == before_done
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "10,11")
 
     # Truncated partial output (simulating interrupted single-process run) fails fast.
     partial_out = tmp_path / "partial.jsonl"
@@ -522,6 +551,118 @@ def test_shards_corrupted_order_bin_triggers_recut_and_placeholder_cmd(shards, t
         "--work-dir", str(work), "--", sys.executable, stub, "--input={input}", "--out={out}", "--resume",
     ])
     assert [r["id"] for r in _read_jsonl(out)] == [f"r{i}" for i in range(10)]
+
+
+def test_shards_field_forwarding_conflicts_and_allow_abbrev_false(shards, tmp_path, monkeypatch):
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    stub = _make_stub_worker(tmp_path)
+
+    rows = [
+        {"uid": "u0", "funder": "National Science Foundation"},
+        {"funder": "Wellcome Trust"},  # fallback uid -> "1"
+        {"uid": "u2", "funder": "NSFC"},
+    ]
+    inp = tmp_path / "custom.jsonl"
+    inp.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+    out = tmp_path / "custom_out.jsonl"
+
+    # Forward explicit --text-field and --id-field to workers when absent from worker cmd;
+    # --text-extra / --id-extra in worker cmd must NOT be misparsed as abbreviations.
+    shards.main([
+        "--input", str(inp), "--out", str(out), "--gpus", "2", "--partition", "hash",
+        "--text-field", "funder", "--id-field", "uid",
+        "--work-dir", str(tmp_path / "w_fields"),
+        "--", sys.executable, stub, "--text-extra", "ignored", "--id-extra", "ignored2",
+    ])
+    out_rows = _read_jsonl(out)
+    assert [(r["id"], r["text"]) for r in out_rows] == [
+        ("u0", "National Science Foundation"),
+        ("1", "Wellcome Trust"),
+        ("u2", "NSFC"),
+    ]
+    assert not (tmp_path / "w_fields").exists()
+
+    # Conflicting --text-field or --id-field between shards.py and worker cmd fails fast.
+    with pytest.raises(SystemExit, match="conflicts with worker command --text-field"):
+        shards.main([
+            "--input", str(inp), "--out", str(tmp_path / "c1.jsonl"), "--gpus", "2",
+            "--text-field", "funder", "--", sys.executable, stub, "--text-field", "other",
+        ])
+    with pytest.raises(SystemExit, match="conflicts with worker command --id-field"):
+        shards.main([
+            "--input", str(inp), "--out", str(tmp_path / "c2.jsonl"), "--gpus", "2",
+            "--id-field", "uid", "--", sys.executable, stub, "--id-field", "other_id",
+        ])
+
+
+def test_shards_nondestructive_order_bin_on_mismatched_resume(shards, tmp_path, monkeypatch):
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    stub = _make_stub_worker(tmp_path)
+
+    rows = [{"id": f"r{i}", "text": f"Org {i}"} for i in range(6)]
+    inp = tmp_path / "in.jsonl"
+    inp.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+    out = tmp_path / "out.jsonl"
+    parts_dir = tmp_path / "out.jsonl.parts"
+    parts_dir.mkdir()
+    work = tmp_path / "work"
+    work.mkdir()
+
+    order_path = parts_dir / "order.bin"
+    _, n_out, part_counts = shards.cut_hash(str(inp), 2, str(work), str(order_path))
+    orig_order_bytes = order_path.read_bytes()
+    plan = {
+        "input": os.path.abspath(str(inp)),
+        "rows": n_out,
+        "gpus": 2,
+        "procs_per_gpu": 1,
+        "parts": 2,
+        "partition": "hash",
+        "part_rows": part_counts,
+        "text_field": "text",
+        "id_field": "id",
+    }
+    (parts_dir / "plan.json").write_text(json.dumps(plan), encoding="utf-8")
+    shutil.rmtree(work)
+
+    # Mutate input row count before resuming -> must fail WITHOUT clobbering existing order.bin.
+    inp.write_text("".join(json.dumps(r) + "\n" for r in rows[:4]), encoding="utf-8")
+    with pytest.raises(SystemExit, match="does not match"):
+        shards.main([
+            "--input", str(inp), "--out", str(out), "--gpus", "2", "--partition", "hash",
+            "--work-dir", str(work), "--", sys.executable, stub,
+        ])
+    assert order_path.read_bytes() == orig_order_bytes
+    assert not [name for name in os.listdir(parts_dir) if name.endswith(".tmp")]
+
+
+def test_shards_reaps_child_workers_on_interrupt_and_spawn_failure(shards, tmp_path, monkeypatch):
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    sleeper = tmp_path / "sleeper.py"
+    sleeper.write_text("import time\ntime.sleep(30)\n", encoding="utf-8")
+
+    inp = tmp_path / "in.jsonl"
+    inp.write_text("".join(json.dumps({"id": f"r{i}", "text": f"Funder {i}"}) + "\n" for i in range(6)), encoding="utf-8")
+    out = tmp_path / "out.jsonl"
+
+    spawned: list[subprocess.Popen] = []
+    orig_popen = shards.subprocess.Popen
+
+    def _interrupt_on_second(cmd, *args, **kwargs):
+        if len(spawned) == 1:
+            raise KeyboardInterrupt("user cancelled")
+        proc = orig_popen(cmd, *args, **kwargs)
+        spawned.append(proc)
+        return proc
+
+    monkeypatch.setattr(shards.subprocess, "Popen", _interrupt_on_second)
+    with pytest.raises(KeyboardInterrupt):
+        shards.main([
+            "--input", str(inp), "--out", str(out), "--gpus", "2", "--partition", "contiguous",
+            "--work-dir", str(tmp_path / "w_int"), "--", sys.executable, str(sleeper),
+        ])
+    assert len(spawned) == 1
+    assert spawned[0].poll() is not None
 
 
 def test_lib_sh_gpus_cuda_visible_devices_and_nvidia_smi(tmp_path):
@@ -775,6 +916,46 @@ check_math 2 2 2
     assert res_nogpu.returncode != 0
     assert "requires at least 1 GPU" in res_nogpu.stderr
 
+    # 7. No fragile grep check for --dedup-cache; mismatched plan.json fails fast BEFORE retriever prewarm.
+    assert "grep -q -- '--dedup-cache'" not in match_text
+    if invocations.exists():
+        invocations.unlink()
+    bad_plan_out = tmp_path / "bad_plan.jsonl"
+    (tmp_path / "bad_plan.jsonl.parts").mkdir()
+    (tmp_path / "bad_plan.jsonl.parts" / "plan.json").write_text(
+        json.dumps({"input": str(inp.resolve()), "gpus": 4, "procs_per_gpu": 1, "parts": 4, "partition": "hash"}),
+        encoding="utf-8",
+    )
+    res_bad_plan = subprocess.run(
+        ["bash", str(match_sh)],
+        env=dict(base_env, OUT=str(bad_plan_out), PROCS_PER_GPU="2", CUDA_VISIBLE_DEVICES="0"),
+        capture_output=True,
+        text=True,
+    )
+    assert res_bad_plan.returncode != 0
+    assert "another input" in res_bad_plan.stderr
+    assert not invocations.exists()
+
+    # 8. MATCH_ARGS forwards retriever-safe flags (--retriever-batch-size) to prewarm without non-retriever flags.
+    out_flags = tmp_path / "flags_out.jsonl"
+    res_flags = subprocess.run(
+        ["bash", str(match_sh)],
+        env=dict(
+            base_env,
+            OUT=str(out_flags),
+            PROCS_PER_GPU="2",
+            CUDA_VISIBLE_DEVICES="3",
+            MATCH_ARGS="--retriever-batch-size 128 --chunk-size 500",
+        ),
+        capture_output=True,
+        text=True,
+    )
+    assert res_flags.returncode == 0, res_flags.stderr
+    flag_calls = _read_jsonl(invocations)
+    assert flag_calls[0]["argv"][0] == "retriever"
+    assert "--retriever-batch-size" in flag_calls[0]["argv"] and "128" in flag_calls[0]["argv"]
+    assert "--chunk-size" not in flag_calls[0]["argv"]
+
 
 def test_benchmark_match_helpers_and_parity_verifiers(bench, tmp_path):
     # 1. Mode 1 benchmark loader + repeated corpus builder
@@ -834,48 +1015,125 @@ def test_benchmark_match_helpers_and_parity_verifiers(bench, tmp_path):
     assert bad["passed"] is False
     assert bad["exact_ror_ids"] == 0
 
-    # 4. Candidate equivalence helper with a lightweight stub matcher
-    class _StubCandGen:
-        active_ids = {"https://ror.org/021nxhr62", "https://ror.org/01cwqze88"}
-        withdrawn = {}
+    bad_plen = tmp_path / "bad_plen.jsonl"
+    bad_plen.write_text(json.dumps({"id": "0", "ror_ids": ["r1"], "p": [0.9123, 0.5]}) + "\n", encoding="utf-8")
+    plen_cmp = bench.compare_output_files(str(ref_p), str(bad_plen), prob_tol=1e-3)
+    assert plen_cmp["passed"] is False
+    assert plen_cmp["sample_mismatches"][0]["reason"] == "prob_len_mismatch"
 
-        def generate_lexical_and_heuristic_candidates(self, san_rec, san_idx, mode, cap=48, sanitized=None, exclude_resolved_ids=None, needed_new=None, phase="full"):
-            return ["https://ror.org/021nxhr62"]
+    # Device normalization for shard workers strips cuda:N (N > 0) while preserving cuda:0/cuda/cpu/None.
+    assert bench._normalize_shard_device(None) is None
+    assert bench._normalize_shard_device("cpu") == "cpu"
+    assert bench._normalize_shard_device("cuda") == "cuda"
+    assert bench._normalize_shard_device("cuda:0") == "cuda:0"
+    assert bench._normalize_shard_device("cuda:1") is None
+    assert bench._normalize_shard_device("cuda:3") is None
 
-        def merge_and_shuffle_candidates(self, san_rec, san_idx, mode, dense_ror_ids=(), dense_k=32, cap=48, seed=1363, shuffle=True, sanitized=None, lex_ror_ids=None):
-            merged = list(dict.fromkeys(list(dense_ror_ids) + list(lex_ror_ids or ())))[:cap]
-            return merged, ""
+    # 4. Candidate equivalence helper tests BOTH matcher.candidates() and explicit two-phase head+tail (workers=1)
+    #    and skips empty queries before calling matcher.retriever.search.
+    from funder_set_point.match import FunderMatcher
+
+    ror_dir = tmp_path / "mini_ror"
+    lookups_dir = tmp_path / "mini_lookups"
+    ror_dir.mkdir()
+    lookups_dir.mkdir()
+    with gzip.open(ror_dir / "records.jsonl.gz", "wt", encoding="utf-8") as gz:
+        for rid, name, acr in (
+            ("https://ror.org/021nxhr62", "National Science Foundation", ["NSF"]),
+            ("https://ror.org/01cwqze88", "National Institutes of Health", ["NIH"]),
+        ):
+            gz.write(json.dumps({
+                "ror_id": rid, "status": "active", "name": name, "acronyms": acr,
+                "labels": [], "aliases": [], "places": [], "types": ["funder"],
+                "fundref_ids": [], "relations": {},
+            }) + "\n")
+    for fn in ("withdrawn.json", "fundref_to_ror.json", "isni_to_ror.json", "grid_to_ror.json"):
+        (ror_dir / fn).write_text("{}", encoding="utf-8")
+
+    searched_queries = []
 
     class _StubRetriever:
         def search(self, texts, k):
+            searched_queries.extend(texts)
+            assert "" not in texts
             return [["https://ror.org/01cwqze88"] for _ in texts]
 
-    class _StubMatcher:
-        blocked_fundrefs = frozenset()
-        dense_k = 32
-        cap = 48
-        seed = 1363
-        cand_gen = _StubCandGen()
-        retriever = _StubRetriever()
-
-        def candidates(self, items):
-            return [["https://ror.org/01cwqze88", "https://ror.org/021nxhr62"] for _ in items]
-
-    eq = bench.verify_candidate_equivalence(_StubMatcher(), [{"id": "0", "text": "NSF"}])
+    with FunderMatcher(records_dir=str(ror_dir), lookups_dir=str(lookups_dir), retriever=None, set_model=None, workers=1) as fm:
+        fm.retriever = _StubRetriever()
+        eq = bench.verify_candidate_equivalence(
+            fm,
+            [
+                {"id": "0", "text": "NSF"},
+                {"id": "empty", "text": ""},
+                {"record_id": "w_ctx", "funding_statement": "Supported by NIH.", "assertions": [{"assertion_idx": 0, "funder_name": "NSF"}]},
+            ],
+        )
     assert eq["passed"] is True
-    assert eq["supports_phase_param"] is True
-    assert eq["exact_matches"] == 1
+    assert eq["two_phase_passed"] is True
+    assert eq["exact_matches"] == 3
+    assert eq["two_phase_exact_matches"] == 3
+    assert "" not in searched_queries
 
-    # 5. Sharded equivalence helper running jobs/shards.py in hash and contiguous modes
+    # 5. Packed backward autograd verifier runs real forward_packed + loss.backward(), zeroes grads, restores eval mode.
+    import torch
+    from funder_set_point.hub_set_model import Packer, SetModel
+
+    class _MiniTok:
+        cls_token_id = 1
+        sep_token_id = 2
+        pad_token_id = 0
+        bos_token_id = None
+        eos_token_id = None
+
+        def __call__(self, texts, add_special_tokens=False, truncation=True, max_length=None):
+            return {"input_ids": [[3 + (ord(c) % 16) for c in t][:max_length] for t in texts]}
+
+    class _MiniPackedEnc(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.config = type("Cfg", (), {"hidden_size": 8})()
+            self.emb = torch.nn.Embedding(32, 8)
+            self.proj = torch.nn.Linear(8, 8)
+
+    class _MiniSetModel(SetModel):
+        def encode_packed(self, ids, cu_seqlens, max_seqlen):
+            return self.enc.proj(self.enc.emb(ids.long()))
+
+    mini_model = _MiniSetModel(_MiniPackedEnc()).eval()
+    mini_cards = {"r1": "National Science Foundation", "r2": "Wellcome Trust"}
+    mini_packer = Packer(_MiniTok(), mini_cards)
+    fake_sm = type(
+        "FakeSM",
+        (),
+        {"packed": True, "model": mini_model, "packer": mini_packer, "device": torch.device("cpu")},
+    )()
+    fake_matcher = type("FakeMatcher", (), {"set_model": fake_sm})()
+    pb = bench.verify_packed_backward(fake_matcher, [("[TARGET] name: NSF", ["r1", "r2"])])
+    assert pb["packed_backward_ok"] is True
+    assert pb["head_grad_finite"] is True
+    assert pb["encoder_grads_finite"] is True
+    assert not mini_model.training
+    assert all(p.grad is None for p in mini_model.parameters())
+
+    # Skips cleanly when packed mode is False.
+    fake_sm.packed = False
+    pb_skip = bench.verify_packed_backward(fake_matcher, [("[TARGET] name: NSF", ["r1", "r2"])])
+    assert pb_skip["skipped"] is True and pb_skip["packed_backward_ok"] is False
+
+    # 6. Sharded equivalence helper running jobs/shards.py in hash and contiguous modes with distinct single vs shard args
+    cmd_log = tmp_path / "bench_cmd_log.jsonl"
     stub_py = tmp_path / "bench_stub_py"
     stub_py.write_text(
         f"#!{sys.executable}\n"
+        + f"CMD_LOG = {str(cmd_log)!r}\n"
         + r"""import argparse, json, os, runpy, sys
 if len(sys.argv) >= 2 and sys.argv[1].endswith("shards.py"):
     sys.argv = sys.argv[1:]
     runpy.run_path(sys.argv[0], run_name="__main__")
     sys.exit(0)
 if len(sys.argv) >= 3 and sys.argv[1] == "-m" and sys.argv[2] == "funder_set_point.match":
+    with open(CMD_LOG, "a", encoding="utf-8") as lf:
+        lf.write(json.dumps(sys.argv[4:]) + "\n")
     ap = argparse.ArgumentParser()
     ap.add_argument("--input", required=True)
     ap.add_argument("--out", required=True)
@@ -903,7 +1161,8 @@ raise SystemExit(f"Unexpected call: {sys.argv}")
     ]
     sh_res = bench.verify_sharded_equivalence(
         parity_rows,
-        base_match_args=[],
+        single_match_args=["--workers", "4", "--device", "cuda:1"],
+        shard_match_args=["--workers", "2"],
         work_dir=str(tmp_path / "bench_sh"),
         shards_script=str(JOBS_DIR / "shards.py"),
         python_exe=str(stub_py),
@@ -913,3 +1172,9 @@ raise SystemExit(f"Unexpected call: {sys.argv}")
     assert sh_res["passed"] is True
     assert sh_res["hash"]["exact_rows"] == 4
     assert sh_res["contiguous"]["exact_rows"] == 4
+    logged_cmds = _read_jsonl(cmd_log)
+    assert "--device" in logged_cmds[0] and "cuda:1" in logged_cmds[0]
+    assert "--workers" in logged_cmds[0] and "4" in logged_cmds[0]
+    for shard_argv in logged_cmds[1:]:
+        assert "--device" not in shard_argv
+        assert "--workers" in shard_argv and "2" in shard_argv

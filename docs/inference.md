@@ -1,10 +1,12 @@
 # Inference
 
-This document explains how to link funder assertions to ROR v2.16 records with the trained retriever and set model. The inference code lives in `src/funder_set_point/match.py`, `src/funder_set_point/hub_set_model.py`, `src/funder_set_point/candidates.py`, and `src/funder_set_point/data_loader.py`.
+This document explains how to link funder assertions to ROR v2.16 records with the trained retriever and set model. The inference code lives in `src/funder_set_point/match.py`, `src/funder_set_point/dense_retriever.py`, `src/funder_set_point/match_io.py`, `src/funder_set_point/hub_set_model.py`, `src/funder_set_point/candidates.py`, and `src/funder_set_point/data_loader.py`.
 
 | Module | Role |
 |---|---|
-| `match.py` | Runs the end-to-end pipeline, chunked streaming, cross-chunk `--dedup-cache`, `--resume`, `retriever` prewarming, and `FunderMatcher` Python class |
+| `match.py` | Runs the end-to-end pipeline, two-phase lexical dispatch, `retriever` prewarming, and `FunderMatcher` Python class |
+| `dense_retriever.py` | Encodes queries and ROR cards with config-aware atomic `ror_vectors.pt` caching and Hub vector fallback |
+| `match_io.py` | Normalizes `.txt`/`.txt.gz` and `.jsonl`/`.jsonl.gz` inputs, manages the bounded `--dedup-cache` LRU, and handles async chunk writing |
 | `hub_set_model.py` | Provides the standalone `SetMatcher` loader, `Packer`, and `format_query` with zero training dependencies |
 | `candidates.py` | Implements `FunderCandidateGenerator` for lexical windows, acronyms, schemes, grant prefixes, and external IDs |
 | `data_loader.py` | Implements `ModeIsolatedCandidateGenerator`, compact card formatting, and deterministic candidate shuffling |
@@ -49,7 +51,7 @@ Prewarming `ror_vectors.pt` once before launching multiple processes stops paral
 
 The CLI accepts three input formats:
 
-1. **Plain text `.txt`.** One funder name per line. The matcher assigns 0-based string line indices as `"id"` and formats each line as a Mode 1 query.
+1. **Plain text `.txt` or `.txt.gz`.** One funder name per line. The matcher assigns 0-based string line indices as `"id"` and formats each line as a Mode 1 query.
 2. **Query JSON Lines `.jsonl` or `.jsonl.gz`.** Rows with `{"id": ..., "text": ...}` use `text` directly if it starts with `[TARGET]`, or format it as Mode 1 via `format_query`. Rows with structured fields `name` or `funder_name`, `scheme`, `award_ids`, `award_title`, `siblings`, `work_countries`, `work_affiliations`, `work_affiliation_rors`, `work_language`, `work_type`, `work_venue`, `work_title`, and `funding_statement` format via `format_query` and pass through the mode-isolated candidate generator.
 3. **Canonical work JSON Lines `.jsonl` or `.jsonl.gz`.** Rows with `{"record_id": ..., "assertions": [...]}` emit one output row per assertion with `"id": f"{record_id}:{idx}"` using the richest mode available on that work. Works with an empty `assertions` list emit zero output rows.
 
@@ -86,7 +88,7 @@ uv run python jobs/shards.py \
         --record-vectors ror_vectors.pt --dedup-cache 200000 --workers 10
 ```
 
-`jobs/shards.py` reads `.txt`, `.jsonl`, and `.jsonl.gz` inputs, honors existing `CUDA_VISIBLE_DEVICES` masks including MIG UUIDs, and assigns worker `i` to `visible_devices[i // procs_per_gpu]`. It handles two partition modes:
+`jobs/shards.py` reads `.txt`, `.txt.gz`, `.jsonl`, and `.jsonl.gz` inputs, honors existing `CUDA_VISIBLE_DEVICES` masks including MIG UUIDs, and assigns worker `i` to `visible_devices[i // procs_per_gpu]`. It handles two partition modes:
 
 - **`hash`, the default.** Streams the input once and routes rows by CRC32 to `gpus * procs_per_gpu` shards while writing output-line shard indices to `<out>.parts/order.bin`. Plain strings, flat queries, and Mode 1 or Mode 2 single-assertion works hash on funder text, scheme, and award IDs so duplicates co-locate on the same worker and hit `--dedup-cache`. Multi-assertion works and contextual works hash on `record_id` so high-volume funders spread evenly across workers instead of creating a straggler shard.
 - **`contiguous`.** Splits consecutive rows into shards without reordering and joins shard outputs sequentially after checking every shard's output line count.
@@ -201,9 +203,9 @@ Cards omit raw FundRef IDs, `child` lists, and `related` lists so multilingual n
 
 ## Packed FlashAttention-2 inference on CUDA GPUs
 
-Installing the GPU extra with `uv sync --extra gpu` installs `flash-attn` on Linux x86_64 Python 3.12 and `orjson` for fast JSONL serialization. When `flash-attn` is installed on a CUDA GPU, `SetMatcher` packs all queries and candidate cards in a batch into one unpadded 1D token tensor up to `--batch-tokens 65536`. Longest inputs pack first to balance batch shapes. The ModernBERT encoder runs in `bf16` on Ampere and newer GPUs, or `fp16` on older CUDA cards, using `flash_attention_2` with `cu_seqlens` boundaries, and the linear scoring head runs in `fp32` on mean-pooled candidate token states.
+Installing the GPU extra with `uv sync --extra gpu` installs `flash-attn` on Linux x86_64 Python 3.12 and `orjson` for fast JSONL serialization. On Ampere and newer CUDA GPUs with `flash-attn` installed, `SetMatcher` packs all queries and candidate cards in a batch into one unpadded 1D token tensor up to `--batch-tokens 65536`. Longest inputs pack first to balance batch shapes. The ModernBERT encoder runs in `bf16` using `flash_attention_2` with `cu_seqlens` boundaries, and the linear scoring head runs in `fp32` on mean-pooled candidate token states.
 
-When FlashAttention-2 is absent, `SetMatcher` falls back automatically to padded SDPA batches of `--batch-size 32` in `bf16` or `fp16` on CUDA or `fp32` on CPU and Apple Silicon. On `wild_400`, packed Hub inference across 400 works and 652 unique queries completes in 115.4 seconds on one CUDA GPU.
+On older pre-Ampere `fp16` CUDA cards or when FlashAttention-2 is absent, `SetMatcher` falls back automatically to padded SDPA batches of `--batch-size 32` in `bf16` or `fp16` on CUDA or `fp32` on CPU and Apple Silicon. On `wild_400`, packed Hub inference across 400 works and 652 unique queries completes in 115.4 seconds on one CUDA GPU.
 
 ## Benchmarking and parity checks
 
@@ -219,4 +221,4 @@ uv run python jobs/benchmark_match.py \
     --json-out benchmark_report.json
 ```
 
-The script measures warm Stage 1 dense and lexical throughput, Stage 2 packed `mmBERT-base` throughput, end-to-end `assertions/s`, peak CUDA allocated memory in GiB via `torch.cuda.max_memory_allocated`, and cross-chunk `--dedup-cache` speedup on both Mode 1 queries and Mode 4/5 contextual works. It also verifies exact candidate equivalence between single-pass `phase="full"` with `workers=1` and parallel `FunderMatcher.candidates`, plus output parity between single-process `match run` and 2-shard `jobs/shards.py` in both `hash` and `contiguous` modes.
+The script measures warm Stage 1 dense and lexical throughput, Stage 2 packed `mmBERT-base` throughput, end-to-end `assertions/s`, and peak CUDA allocated memory in GiB via `torch.cuda.max_memory_allocated` on both Mode 1 queries and Mode 4/5 contextual works, plus cross-chunk `--dedup-cache` speedup on a repeated Mode 1 corpus. It verifies exact candidate equivalence across single-pass `phase="full"` with `workers=1`, explicit two-phase lexical dispatch, and parallel `FunderMatcher.candidates`, checks output parity between single-process `match run` and 2-shard `jobs/shards.py` in both `hash` and `contiguous` modes, and runs a packed `flash_attention_2` backward autograd check when CUDA and `flash-attn` are available.

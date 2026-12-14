@@ -13,7 +13,7 @@ import types
 import unittest
 from unittest import mock
 
-from funder_set_point import match
+from funder_set_point import dense_retriever, match, match_io
 
 
 def _write_mini_ror_dir(tmp: str, ror_rows: list[dict], withdrawn: dict | None = None, blocked: list[str] | None = None):
@@ -885,6 +885,7 @@ class TestMatchThroughput(unittest.TestCase):
 
     def test_retriever_subcommand_atomic_vectors_and_card_config(self) -> None:
         import numpy as np
+        import zipfile
 
         ror_rows = _sample_ror_rows()
 
@@ -912,8 +913,9 @@ class TestMatchThroughput(unittest.TestCase):
             def numpy(self):
                 return self.arr
 
-        saved_payloads: dict[str, dict] = {}
-        save_paths_seen: list[str] = []
+        saved_by_content: dict[bytes, dict] = {}
+        save_names_seen: list[str] = []
+        save_counter = 0
 
         class _FakeTorch:
             float16 = "fp16"
@@ -934,16 +936,30 @@ class TestMatchThroughput(unittest.TestCase):
                     return False
 
             @staticmethod
-            def save(obj, path):
-                save_paths_seen.append(path)
-                with open(path, "wb") as f:
-                    f.write(b"PT")
-                saved_payloads[path] = obj
+            def save(obj, f):
+                nonlocal save_counter
+                save_counter += 1
+                token = f"PT:{save_counter}".encode("ascii")
+                if hasattr(f, "write"):
+                    save_names_seen.append(f.name)
+                    f.write(token)
+                else:
+                    save_names_seen.append(str(f))
+                    with open(f, "wb") as fp:
+                        fp.write(token)
+                saved_by_content[token] = obj
 
             @staticmethod
             def load(path, map_location="cpu"):
-                # Map final replaced path back to payload written via tmp.
-                return saved_payloads.get(path) or saved_payloads[f"{path}.tmp.{os.getpid()}"]
+                with open(path, "rb") as fp:
+                    raw = fp.read()
+                if raw == b"CORRUPT_ZIP":
+                    raise zipfile.BadZipFile("truncated archive")
+                if raw == b"MALFORMED":
+                    return {"not_vectors": 1}
+                if raw not in saved_by_content:
+                    raise EOFError("unexpected truncated payload")
+                return saved_by_content[raw]
 
         encoded_passages: list[list[str]] = []
 
@@ -974,10 +990,30 @@ class TestMatchThroughput(unittest.TestCase):
             os.makedirs(model_dir, exist_ok=True)
             with open(os.path.join(model_dir, "config.json"), "w", encoding="utf-8") as f:
                 json.dump({}, f)
+
+            # Default config (5, 8) produces exact backward-compatible 4-key dict.
+            vec_default = os.path.join(tmp, "cache", "ror_vectors_default.pt")
+            with mock.patch.dict(sys.modules, {"torch": _FakeTorch, "sentence_transformers": fake_st_mod}):
+                rc0 = match.main(
+                    [
+                        "retriever",
+                        "--records", rec_dir,
+                        "--lookups", lookups_dir,
+                        "--retriever", model_dir,
+                        "--record-vectors", vec_default,
+                    ]
+                )
+            self.assertEqual(rc0, 0)
+            saved_default = _FakeTorch.load(vec_default)
+            self.assertEqual(set(saved_default["key"].keys()), {"model", "weights", "records", "record_length"})
+
+            # Non-default retriever_config.json encodes with custom card caps and records them in cache key.
             with open(os.path.join(model_dir, "retriever_config.json"), "w", encoding="utf-8") as f:
                 json.dump({"max_other_names": 10, "relation_cap": 6}, f)
 
             vec_path = os.path.join(tmp, "cache", "ror_vectors.pt")
+            encoded_passages.clear()
+            save_names_seen.clear()
             stderr_buf = io.StringIO()
             with (
                 mock.patch.dict(sys.modules, {"torch": _FakeTorch, "sentence_transformers": fake_st_mod}),
@@ -987,98 +1023,127 @@ class TestMatchThroughput(unittest.TestCase):
                 rc = match.main(
                     [
                         "retriever",
-                        "--records",
-                        rec_dir,
-                        "--lookups",
-                        lookups_dir,
-                        "--retriever",
-                        model_dir,
-                        "--record-vectors",
-                        vec_path,
+                        "--records", rec_dir,
+                        "--lookups", lookups_dir,
+                        "--retriever", model_dir,
+                        "--record-vectors", vec_path,
                     ]
                 )
             self.assertEqual(rc, 0)
             self.assertTrue(os.path.isfile(vec_path))
-            self.assertFalse(os.path.exists(f"{vec_path}.tmp.{os.getpid()}"))
-            self.assertEqual(save_paths_seen, [f"{vec_path}.tmp.{os.getpid()}"])
+            self.assertEqual(len(save_names_seen), 1)
+            tmp_base = os.path.basename(save_names_seen[0])
+            self.assertTrue(tmp_base.startswith(".ror_vectors.pt.") and tmp_base.endswith(".tmp"))
+            self.assertFalse(os.path.exists(save_names_seen[0]))
             self.assertIn("shape=(5, 4)", stderr_buf.getvalue())
-            # retriever_config.json max_other_names=10 included aliases 0..9 (not truncated at default 8).
             self.assertIn("NSF Alias 9", encoded_passages[0][0])
             self.assertNotIn("NSF Alias 10", encoded_passages[0][0])
+            saved_custom = _FakeTorch.load(vec_path)
+            self.assertEqual(saved_custom["key"]["card_relation_cap"], 6)
+            self.assertEqual(saved_custom["key"]["card_max_other_names"], 10)
 
-            # Second invocation with warm ror_vectors.pt verifies cache without re-encoding.
+            # Warm cache hit verifies cache without re-encoding OR formatting any compact ROR cards.
             encoded_passages.clear()
             with (
                 mock.patch.dict(sys.modules, {"torch": _FakeTorch, "sentence_transformers": fake_st_mod}),
                 mock.patch.object(match, "SetMatcher", side_effect=AssertionError("SetMatcher must not load")),
+                mock.patch.object(
+                    dense_retriever,
+                    "format_compact_ror_card",
+                    side_effect=AssertionError("Warm cache hit must not format ROR cards"),
+                ),
             ):
                 rc2 = match.main(
                     [
                         "retriever",
-                        "--records",
-                        rec_dir,
-                        "--lookups",
-                        lookups_dir,
-                        "--retriever",
-                        model_dir,
-                        "--record-vectors",
-                        vec_path,
+                        "--records", rec_dir,
+                        "--lookups", lookups_dir,
+                        "--retriever", model_dir,
+                        "--record-vectors", vec_path,
                     ]
                 )
             self.assertEqual(rc2, 0)
             self.assertEqual(encoded_passages, [])
 
-            # Also verify `card_max_other_names` alias key when cold-encoding into a fresh path.
+            # Changing card_max_other_names while reusing the SAME vec_path invalidates cache key and re-encodes!
             with open(os.path.join(model_dir, "retriever_config.json"), "w", encoding="utf-8") as f:
                 json.dump({"card_max_other_names": 11}, f)
-            vec_path2 = os.path.join(tmp, "cache", "ror_vectors_v2.pt")
+            encoded_passages.clear()
             with mock.patch.dict(sys.modules, {"torch": _FakeTorch, "sentence_transformers": fake_st_mod}):
                 rc3 = match.main(
                     [
                         "retriever",
-                        "--records",
-                        rec_dir,
-                        "--lookups",
-                        lookups_dir,
-                        "--retriever",
-                        model_dir,
-                        "--record-vectors",
-                        vec_path2,
+                        "--records", rec_dir,
+                        "--lookups", lookups_dir,
+                        "--retriever", model_dir,
+                        "--record-vectors", vec_path,
                     ]
                 )
             self.assertEqual(rc3, 0)
+            self.assertEqual(len(encoded_passages), 1)
             self.assertIn("NSF Alias 10", encoded_passages[0][0])
             self.assertNotIn("NSF Alias 11", encoded_passages[0][0])
+            saved_v3 = _FakeTorch.load(vec_path)
+            self.assertEqual(saved_v3["key"]["card_max_other_names"], 11)
+            self.assertEqual(saved_v3["key"]["card_relation_cap"], 5)
+
+            # Corrupt ror_vectors.pt (BadZipFile or malformed dict) warns and rebuilds atomically.
+            for bad_bytes in (b"CORRUPT_ZIP", b"MALFORMED"):
+                with open(vec_path, "wb") as f:
+                    f.write(bad_bytes)
+                encoded_passages.clear()
+                warn_buf = io.StringIO()
+                with (
+                    mock.patch.dict(sys.modules, {"torch": _FakeTorch, "sentence_transformers": fake_st_mod}),
+                    contextlib.redirect_stderr(warn_buf),
+                ):
+                    rc_rec = match.main(
+                        [
+                            "retriever",
+                            "--records", rec_dir,
+                            "--lookups", lookups_dir,
+                            "--retriever", model_dir,
+                            "--record-vectors", vec_path,
+                        ]
+                    )
+                self.assertEqual(rc_rec, 0)
+                self.assertIn("warning: ignoring", warn_buf.getvalue())
+                self.assertEqual(len(encoded_passages), 1)
+                self.assertEqual(_FakeTorch.load(vec_path)["key"]["card_max_other_names"], 11)
 
             # Atomic save failure cleans up temp file and leaves existing target intact.
-            def _failing_save(_obj, path):
-                with open(path, "wb") as f:
-                    f.write(b"partial")
+            before_bytes = open(vec_path, "rb").read()
+            cache_dir = os.path.dirname(vec_path)
+            before_files = set(os.listdir(cache_dir))
+
+            def _failing_save(_obj, f):
+                f.write(b"partial")
                 raise OSError("disk full")
 
             with mock.patch.dict(sys.modules, {"torch": types.SimpleNamespace(save=_failing_save)}):
                 with self.assertRaisesRegex(OSError, "disk full"):
                     match._atomic_torch_save({"x": 1}, vec_path)
-            self.assertFalse(os.path.exists(f"{vec_path}.tmp.{os.getpid()}"))
-            with open(vec_path, "rb") as f:
-                self.assertEqual(f.read(), b"PT")
+            self.assertEqual(set(os.listdir(cache_dir)), before_files)
+            self.assertEqual(open(vec_path, "rb").read(), before_bytes)
 
             # Missing --record-vectors or negative --dedup-cache fails argument validation.
             with self.assertRaises(SystemExit):
                 match.main(["retriever", "--records", rec_dir, "--retriever", model_dir])
             with self.assertRaises(SystemExit):
-                match.main(["retriever", "--records", rec_dir, "--retriever", model_dir, "--record-vectors", vec_path, "--dedup-cache", "-1"])
+                match.main(
+                    ["retriever", "--records", rec_dir, "--retriever", model_dir, "--record-vectors", vec_path, "--dedup-cache", "-1"]
+                )
 
     def test_async_writer_orjson_order_and_error_propagation(self) -> None:
         # Verify _dumps_line with both stdlib fallback and mocked orjson fast path.
         row = {"id": "1", "name": "Universite de Paris \u00e9", "p": [0.95]}
-        with mock.patch.object(match, "_orjson", None):
+        with mock.patch.object(match_io, "_orjson", None):
             line_std = match._dumps_line(row)
         self.assertTrue(line_std.endswith("\n"))
         self.assertEqual(json.loads(line_std), row)
 
         fake_orjson = types.SimpleNamespace(dumps=lambda obj: json.dumps(obj, separators=(",", ":")).encode("utf-8"))
-        with mock.patch.object(match, "_orjson", fake_orjson):
+        with mock.patch.object(match_io, "_orjson", fake_orjson):
             line_fast = match._dumps_line(row)
         self.assertTrue(line_fast.endswith("\n"))
         self.assertEqual(json.loads(line_fast), row)
@@ -1123,7 +1188,7 @@ class TestMatchThroughput(unittest.TestCase):
             with (
                 mock.patch.object(match, "_DenseRetriever", _Ret),
                 mock.patch.object(match, "SetMatcher", _Set),
-                mock.patch.object(match, "_write_chunk_sync", _jitter_write),
+                mock.patch.object(match_io, "_write_chunk_sync", _jitter_write),
             ):
                 rc = match.main(
                     [
@@ -1163,7 +1228,7 @@ class TestMatchThroughput(unittest.TestCase):
             with (
                 mock.patch.object(match, "_DenseRetriever", _Ret),
                 mock.patch.object(match, "SetMatcher", _Set),
-                mock.patch.object(match, "_write_chunk_sync", _fail_first_write),
+                mock.patch.object(match_io, "_write_chunk_sync", _fail_first_write),
             ):
                 with self.assertRaisesRegex(OSError, "disk full mid-stream"):
                     match.main(
@@ -1191,7 +1256,7 @@ class TestMatchThroughput(unittest.TestCase):
             with (
                 mock.patch.object(match, "_DenseRetriever", _Ret),
                 mock.patch.object(match, "SetMatcher", _Set),
-                mock.patch.object(match, "_write_chunk_sync", side_effect=OSError("final flush failed")),
+                mock.patch.object(match_io, "_write_chunk_sync", side_effect=OSError("final flush failed")),
             ):
                 with self.assertRaisesRegex(OSError, "final flush failed"):
                     match.main(
@@ -1289,6 +1354,215 @@ class TestMatchThroughput(unittest.TestCase):
                         workers=2,
                     )
                 self.assertEqual(events, ["gc_freeze", "pool_create", "pool_terminate", "pool_join", "gc_unfreeze"])
+
+                # Verify gc.collect() precedes gc.freeze() and refcount keeps CoW frozen across overlapping forked matchers.
+                events.clear()
+                self.assertEqual(match._FORK_FREEZE_COUNT, 0)
+                with (
+                    mock.patch.object(match.gc, "collect", side_effect=lambda: events.append("gc_collect")),
+                ):
+                    fm1 = match.FunderMatcher(
+                        records_dir=rec_dir, lookups_dir=lookups_dir, retriever=None, set_model=None, workers=2
+                    )
+                    self.assertEqual(match._FORK_FREEZE_COUNT, 1)
+                    self.assertEqual(events, ["gc_collect", "gc_freeze", "pool_create"])
+
+                    fm2 = match.FunderMatcher(
+                        records_dir=rec_dir, lookups_dir=lookups_dir, retriever=None, set_model=None, workers=2
+                    )
+                    self.assertEqual(match._FORK_FREEZE_COUNT, 2)
+                    self.assertNotIn("gc_unfreeze", events)
+
+                    fm1.close()
+                    self.assertEqual(match._FORK_FREEZE_COUNT, 1)
+                    self.assertNotIn("gc_unfreeze", events)
+                    # Repeated close() on fm1 must be idempotent and never decrement refcount twice.
+                    fm1.close()
+                    self.assertEqual(match._FORK_FREEZE_COUNT, 1)
+                    self.assertNotIn("gc_unfreeze", events)
+
+                    fm2.close()
+                    self.assertEqual(match._FORK_FREEZE_COUNT, 0)
+                    self.assertEqual(events.count("gc_unfreeze"), 1)
+
+    def test_txt_gz_single_process_parity_and_resume_single_blocked_load(self) -> None:
+        ror_rows = _sample_ror_rows()
+        ror_nsf = "https://ror.org/021nxhr62"
+        ror_wt = "https://ror.org/029chgv08"
+
+        class _Ret:
+            def __init__(self, *_a, **_kw):
+                pass
+
+            def search(self, qs, k):
+                return [[ror_wt if "Wellcome" in q else ror_nsf] for q in qs]
+
+        class _Set:
+            @classmethod
+            def from_pretrained(cls, *_a, **_kw):
+                return cls()
+
+            def predict(self, pairs, *_a, **_kw):
+                return [[(c[0], 0.92)] if c else [] for _, c in pairs]
+
+        raw_lines = [
+            "National Science Foundation",
+            "",
+            "Wellcome Trust",
+            "National Science Foundation",
+            "東京大学",
+        ]
+        raw_bytes = b"".join(s.encode("utf-8") + (b"\r\n" if i % 2 == 0 else b"\n") for i, s in enumerate(raw_lines))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            rec_dir, lookups_dir = _write_mini_ror_dir(tmp, ror_rows)
+            in_txt = os.path.join(tmp, "in.txt")
+            in_txt_gz = os.path.join(tmp, "in.txt.gz")
+            with open(in_txt, "wb") as f:
+                f.write(raw_bytes)
+            with gzip.open(in_txt_gz, "wb") as gz:
+                gz.write(raw_bytes)
+
+            with (
+                mock.patch.object(match, "_DenseRetriever", _Ret),
+                mock.patch.object(match, "SetMatcher", _Set),
+            ):
+                for mode in ("candidates", "run"):
+                    out_plain = os.path.join(tmp, f"{mode}_plain.jsonl")
+                    out_gz = os.path.join(tmp, f"{mode}_gz.jsonl")
+                    for inp, outp in ((in_txt, out_plain), (in_txt_gz, out_gz)):
+                        argv = [
+                            mode,
+                            "--input", inp,
+                            "--records", rec_dir,
+                            "--lookups", lookups_dir,
+                            "--retriever", "mock/ret",
+                            "--out", outp,
+                            "--chunk-size", "2",
+                        ]
+                        if mode == "run":
+                            argv.extend(["--set-model", "mock/set"])
+                        self.assertEqual(match.main(argv), 0)
+                    self.assertEqual(open(out_plain, encoding="utf-8").read(), open(out_gz, encoding="utf-8").read())
+
+                # Resume on .txt.gz input loads blocked_fundrefs only ONCE and finishes remaining rows.
+                out_res = os.path.join(tmp, "resume_gz.jsonl")
+                with open(out_res, "w", encoding="utf-8") as f:
+                    f.write(json.dumps({"id": "0", "ror_ids": [ror_nsf], "p": [0.92]}) + "\n")
+                    f.write(json.dumps({"id": "1", "ror_ids": [], "p": []}) + "\n")
+                orig_load_blocked = match.load_all_blocked_fundref_ids
+                with mock.patch.object(match, "load_all_blocked_fundref_ids", wraps=orig_load_blocked) as spy_blocked:
+                    rc = match.main(
+                        [
+                            "run",
+                            "--input", in_txt_gz,
+                            "--records", rec_dir,
+                            "--lookups", lookups_dir,
+                            "--retriever", "mock/ret",
+                            "--set-model", "mock/set",
+                            "--out", out_res,
+                            "--chunk-size", "2",
+                            "--resume",
+                        ]
+                    )
+                self.assertEqual(rc, 0)
+                self.assertEqual(spy_blocked.call_count, 1)
+                res_rows = [json.loads(line) for line in open(out_res, encoding="utf-8") if line.strip()]
+                self.assertEqual([r["id"] for r in res_rows], ["0", "1", "2", "3", "4"])
+
+    def test_has_tail_sources_delegation_and_chunk_wait_timing(self) -> None:
+        import re
+
+        ror_rows = _sample_ror_rows()
+        ror_nsf = "https://ror.org/021nxhr62"
+        ror_wt = "https://ror.org/029chgv08"
+
+        # 1. Verify _resolve_tail_deficits delegates to cand_gen.has_tail_sources when present.
+        with tempfile.TemporaryDirectory() as tmp:
+            rec_dir, lookups_dir = _write_mini_ror_dir(tmp, ror_rows)
+            fm = match.FunderMatcher(
+                records_dir=rec_dir, lookups_dir=lookups_dir, retriever=None, set_model=None, cap=4, dense_k=2, workers=1
+            )
+            tail_calls = []
+            orig_cand_gen = fm.cand_gen
+
+            class _CustomTailGen:
+                active_ids = orig_cand_gen.active_ids
+                withdrawn = orig_cand_gen.withdrawn
+
+                def has_tail_sources(self, rec, fidx, mode):
+                    return False
+
+                def generate_lexical_and_heuristic_candidates(
+                    self, record, focal_idx, mode, cap=48, sanitized=None, exclude_resolved_ids=None, needed_new=None, phase="full", seed_ordered=None
+                ):
+                    tail_calls.append(phase)
+                    return [ror_nsf]
+
+                def merge_and_shuffle_candidates(self, *args, **kwargs):
+                    return orig_cand_gen.merge_and_shuffle_candidates(*args, **kwargs)
+
+            fm.cand_gen = _CustomTailGen()
+            norm = match._normalize_item(
+                {"record_id": "w1", "funding_statement": "Supported by NIH.", "assertions": [{"assertion_idx": 0, "funder_name": "NSF"}]},
+                0,
+                fm.blocked_fundrefs,
+            )
+            plan = fm._build_candidate_plan(norm)
+            fm._finish_candidate_plan(plan, lex_by_task=[[ror_nsf]], dense_hits=[[ror_wt]])
+            self.assertEqual(tail_calls, [])
+
+            # 2. Verify chunk 1 reported duration includes next_future.result() wait time.
+            class _Ret:
+                def __init__(self, *_a, **_kw):
+                    pass
+
+                def search(self, qs, k):
+                    return [[ror_nsf] for _ in qs]
+
+            class _Set:
+                @classmethod
+                def from_pretrained(cls, *_a, **_kw):
+                    return cls()
+
+                def predict(self, pairs, *_a, **_kw):
+                    return [[(ror_nsf, 0.9)] for _ in pairs]
+
+            orig_solve = match.FunderMatcher._solve_lex_tasks
+
+            def _slow_bg_solve(self_fm, p, abort_event=None):
+                time.sleep(0.06)
+                return orig_solve(self_fm, p, abort_event=abort_event)
+
+            in_p = os.path.join(tmp, "timing.txt")
+            out_p = os.path.join(tmp, "timing_out.jsonl")
+            with open(in_p, "w", encoding="utf-8") as f:
+                f.write("National Science Foundation\nWellcome Trust\n")
+
+            err_buf = io.StringIO()
+            with (
+                mock.patch.object(match, "_DenseRetriever", _Ret),
+                mock.patch.object(match, "SetMatcher", _Set),
+                mock.patch.object(match.FunderMatcher, "_solve_lex_tasks", _slow_bg_solve),
+                contextlib.redirect_stderr(err_buf),
+            ):
+                rc = match.main(
+                    [
+                        "run",
+                        "--input", in_p,
+                        "--records", rec_dir,
+                        "--lookups", lookups_dir,
+                        "--retriever", "mock/ret",
+                        "--set-model", "mock/set",
+                        "--out", out_p,
+                        "--chunk-size", "1",
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            dts = [float(m.group(1)) for m in re.finditer(r"in ([0-9.]+) s,", err_buf.getvalue())]
+            self.assertEqual(len(dts), 2)
+            # Chunk 1 waited on _slow_bg_solve (0.06s), so its recorded duration must reflect that wait.
+            self.assertGreaterEqual(dts[1], 0.045)
 
 
 if __name__ == "__main__":

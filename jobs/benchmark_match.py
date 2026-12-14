@@ -1,4 +1,4 @@
-"""Measure warm throughput and verify exact candidate and sharded output parity.
+"""Measure warm throughput and verify exact candidate, packed backward, and sharded output parity.
 
     python jobs/benchmark_match.py --records dataset/data/ror_records \\
         --lookups dataset/data/lookups \\
@@ -10,16 +10,17 @@
 Benchmarks warm Stage 1 (dense + lexical), Stage 2 packed mmBERT-base, end-to-end
 FunderMatcher.match, and cross-chunk --dedup-cache corpus throughput alongside peak
 CUDA memory (GiB) on Mode 1 strings and Mode 4/5 contextual works. Also checks exact
-candidate equivalence between single-pass phase="full" (workers=1) and parallel
-Two-Phase FunderMatcher.candidates, plus output equivalence between single-process
-match run and 2-shard jobs/shards.py (hash and contiguous).
+candidate equivalence between single-pass phase="full" (workers=1), explicit two-phase
+head+tail lexical dispatch, and FunderMatcher.candidates, runs a packed flash_attention_2
+forward+backward autograd check when CUDA + flash_attn are available, and checks output
+equivalence between single-process match run and 2-shard jobs/shards.py (hash and contiguous).
 """
 from __future__ import annotations
 
 import argparse
 import collections
+import contextlib
 import gzip
-import inspect
 import json
 import os
 import random
@@ -36,7 +37,6 @@ from funder_set_point.match import (
     DEFAULT_SET_MODEL_REPO,
     FunderMatcher,
     _normalize_item,
-    build_parser as build_match_parser,
     unique,
 )
 from funder_set_point.records import default_root_dir, resolve_benchmark_path, resolve_ror
@@ -68,11 +68,80 @@ def _write_json_atomic(path: str, payload: dict) -> None:
     parent = os.path.dirname(os.path.abspath(path))
     if parent:
         os.makedirs(parent, exist_ok=True)
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(payload, f, indent=2)
-        f.write("\n")
-    os.replace(tmp, path)
+    tmp: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=parent,
+            prefix=f".{os.path.basename(path)}.",
+            suffix=".tmp",
+            delete=False,
+        ) as f:
+            tmp = f.name
+            json.dump(payload, f, indent=2)
+            f.write("\n")
+            f.flush()
+            with contextlib.suppress(OSError):
+                os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        if tmp is not None:
+            with contextlib.suppress(OSError):
+                if os.path.exists(tmp):
+                    os.unlink(tmp)
+        raise
+
+
+def _normalize_shard_device(device: str | None) -> str | None:
+    """Strip explicit non-zero CUDA ordinals because shards.py isolates each worker to one visible GPU."""
+    if not device:
+        return None
+    if device.startswith("cuda:"):
+        try:
+            if int(device.split(":", 1)[1]) > 0:
+                return None
+        except ValueError:
+            pass
+    return device
+
+
+def _build_match_cli_args(
+    *,
+    records_dir: str,
+    lookups_dir: str | None,
+    retriever: str,
+    set_model: str,
+    record_vectors: str | None,
+    dense_k: int,
+    cap: int,
+    seed: int,
+    batch_size: int,
+    batch_tokens: int,
+    workers: int,
+    device: str | None,
+    no_compile: bool,
+) -> list[str]:
+    args = [
+        "--records", records_dir,
+        "--retriever", retriever,
+        "--set-model", set_model,
+        "--dense-k", str(dense_k),
+        "--cap", str(cap),
+        "--seed", str(seed),
+        "--batch-size", str(batch_size),
+        "--batch-tokens", str(batch_tokens),
+        "--workers", str(max(1, workers)),
+    ]
+    if lookups_dir:
+        args.extend(["--lookups", lookups_dir])
+    if record_vectors:
+        args.extend(["--record-vectors", record_vectors])
+    if device:
+        args.extend(["--device", device])
+    if no_compile:
+        args.append("--no-compile")
+    return args
 
 
 def load_mode1_items(path: str, limit: int = 0) -> tuple[list[dict], list[int]]:
@@ -178,7 +247,7 @@ def _cuda_device(matcher: FunderMatcher):
 
 
 def _cuda_sync(dev) -> None:
-    if dev is None:
+    if dev is None or getattr(dev, "type", None) != "cuda":
         return
     import torch
 
@@ -186,7 +255,7 @@ def _cuda_sync(dev) -> None:
 
 
 def _cuda_reset_peak(dev) -> None:
-    if dev is None:
+    if dev is None or getattr(dev, "type", None) != "cuda":
         return
     import torch
 
@@ -195,7 +264,7 @@ def _cuda_reset_peak(dev) -> None:
 
 
 def _cuda_peak_gib(dev) -> float:
-    if dev is None:
+    if dev is None or getattr(dev, "type", None) != "cuda":
         return 0.0
     import torch
 
@@ -277,7 +346,7 @@ def measure_workload(
         _cuda_sync(dev)
         stage1_times.append(time.perf_counter() - t1)
 
-    pair_keys = [(q, tuple(c)) for q, c in zip(q_texts, cands_list)]
+    pair_keys = [(q, tuple(c)) for q, c in zip(q_texts, cands_list, strict=True)]
     uniq_pairs, _ = unique(pair_keys)
     stage2_inputs = [(q, list(c)) for q, c in uniq_pairs]
     stage2_times: list[float] = []
@@ -339,50 +408,65 @@ def measure_workload(
 
 
 def verify_candidate_equivalence(matcher: FunderMatcher, items: list) -> dict:
-    """Compare single-pass phase='full' (workers=1) candidates against matcher.candidates(items)."""
+    """Compare single-pass phase='full' (workers=1) against both matcher.candidates() and explicit two-phase head+tail."""
     norm_items = []
     for idx, item in enumerate(items):
         norm_items.extend(_normalize_item(item, idx, matcher.blocked_fundrefs))
     if not norm_items:
-        return {"passed": True, "n_assertions": 0, "exact_matches": 0, "mismatches": 0, "sample_mismatches": []}
+        return {
+            "passed": True,
+            "two_phase_passed": True,
+            "n_assertions": 0,
+            "exact_matches": 0,
+            "mismatches": 0,
+            "two_phase_mismatches": 0,
+            "sample_mismatches": [],
+        }
 
-    q_texts = [it[1] for it in norm_items]
-    uniq_q, q_at = unique(q_texts)
+    nonempty_q = [it[1] for it in norm_items if it[1]]
+    uniq_q, _ = unique(nonempty_q)
+    q_to_idx = {q: i for i, q in enumerate(uniq_q)}
     dense_hits = (
         matcher.retriever.search(uniq_q, matcher.dense_k)
-        if matcher.retriever is not None
+        if matcher.retriever is not None and uniq_q
         else [[] for _ in uniq_q]
     )
 
     gen_fn = matcher.cand_gen.generate_lexical_and_heuristic_candidates
-    supports_phase = "phase" in inspect.signature(gen_fn).parameters
     active_ids = matcher.cand_gen.active_ids
     withdrawn = matcher.cand_gen.withdrawn
     dense_limit = min(max(0, matcher.dense_k), matcher.cap)
 
     ref_cands: list[list[str]] = []
-    for idx, (_, q_text, rec, fidx, mode) in enumerate(norm_items):
+    for _, q_text, rec, fidx, mode in norm_items:
         if not q_text:
             ref_cands.append([])
             continue
         san_rec, san_idx = sanitize_record_for_mode(rec, fidx, mode, matcher.blocked_fundrefs)
-        d_ids = dense_hits[q_at[idx]]
+        d_ids = dense_hits[q_to_idx[q_text]]
         seen: set[str] = set()
         for rid in d_ids:
             if len(seen) >= dense_limit:
                 break
-            rr = resolve_ror(rid, active_ids, withdrawn)
+            if not rid:
+                continue
+            rr = rid if rid in active_ids else resolve_ror(rid, active_ids, withdrawn)
             if rr and rr not in seen:
                 seen.add(rr)
-        lex_kw = {
-            "cap": matcher.cap,
-            "sanitized": (san_rec, san_idx),
-            "exclude_resolved_ids": seen,
-            "needed_new": max(0, matcher.cap - len(seen)),
-        }
-        if supports_phase:
-            lex_kw["phase"] = "full"
-        lex_ids = gen_fn(san_rec, san_idx, mode, **lex_kw) if len(seen) < matcher.cap else []
+        lex_ids = (
+            gen_fn(
+                san_rec,
+                san_idx,
+                mode,
+                cap=matcher.cap,
+                sanitized=(san_rec, san_idx),
+                exclude_resolved_ids=seen,
+                needed_new=max(0, matcher.cap - len(seen)),
+                phase="full",
+            )
+            if len(seen) < matcher.cap
+            else []
+        )
         merged, _ = matcher.cand_gen.merge_and_shuffle_candidates(
             san_rec,
             san_idx,
@@ -401,28 +485,119 @@ def verify_candidate_equivalence(matcher: FunderMatcher, items: list) -> dict:
     if len(opt_cands) != len(ref_cands):
         raise RuntimeError(f"Candidate count mismatch: ref={len(ref_cands)} opt={len(opt_cands)}")
 
+    plan = matcher._build_candidate_plan(norm_items)
+    lex_head = matcher._solve_lex_tasks(plan)
+    plan_dense = [dense_hits[q_to_idx[q]] for q in plan["uniq_q"]]
+    _, two_phase_cands = matcher._finish_candidate_plan(plan, lex_by_task=lex_head, dense_hits=plan_dense)
+    if len(two_phase_cands) != len(ref_cands):
+        raise RuntimeError(f"Two-phase candidate count mismatch: ref={len(ref_cands)} two_phase={len(two_phase_cands)}")
+
     mismatches = []
-    for i, (ref_row, opt_row) in enumerate(zip(ref_cands, opt_cands)):
+    two_phase_mismatches = []
+    for i, (ref_row, opt_row, tp_row) in enumerate(zip(ref_cands, opt_cands, two_phase_cands, strict=True)):
         if ref_row != opt_row:
             mismatches.append(
                 {
                     "index": i,
                     "id": norm_items[i][0],
                     "mode": norm_items[i][4],
+                    "kind": "candidates",
                     "ref_len": len(ref_row),
                     "opt_len": len(opt_row),
                     "ref_head": ref_row[:5],
                     "opt_head": opt_row[:5],
                 }
             )
+        if ref_row != tp_row:
+            two_phase_mismatches.append(
+                {
+                    "index": i,
+                    "id": norm_items[i][0],
+                    "mode": norm_items[i][4],
+                    "kind": "two_phase",
+                    "ref_len": len(ref_row),
+                    "opt_len": len(tp_row),
+                    "ref_head": ref_row[:5],
+                    "opt_head": tp_row[:5],
+                }
+            )
     return {
-        "passed": len(mismatches) == 0,
-        "supports_phase_param": supports_phase,
+        "passed": len(mismatches) == 0 and len(two_phase_mismatches) == 0,
+        "two_phase_passed": len(two_phase_mismatches) == 0,
         "n_assertions": len(ref_cands),
         "exact_matches": len(ref_cands) - len(mismatches),
+        "two_phase_exact_matches": len(ref_cands) - len(two_phase_mismatches),
         "mismatches": len(mismatches),
-        "sample_mismatches": mismatches[:5],
+        "two_phase_mismatches": len(two_phase_mismatches),
+        "sample_mismatches": (mismatches + two_phase_mismatches)[:5],
     }
+
+
+def verify_packed_backward(matcher: FunderMatcher, sample_items: list[tuple[str, list[str]]]) -> dict:
+    """Run 1 real packed FA2 forward + loss.backward() step on SetModel, zero grads, and restore eval mode."""
+    import torch
+    import torch.nn.functional as F
+
+    from funder_set_point.hub_set_model import cuda_amp_dtype
+
+    sm = matcher.set_model
+    if sm is None or not getattr(sm, "packed", False):
+        return {
+            "packed_backward_ok": False,
+            "skipped": True,
+            "reason": "packed flash_attention_2 is not active on this device",
+        }
+    nonempty = [(q, c) for q, c in sample_items if q and c][:4]
+    if not nonempty:
+        return {
+            "packed_backward_ok": False,
+            "skipped": True,
+            "reason": "no non-empty candidate pairs available",
+        }
+
+    model = sm.model
+    packer = sm.packer
+    dev = sm.device
+    amp_dtype = cuda_amp_dtype(dev)
+    was_training = model.training
+    model.train()
+    model.zero_grad(set_to_none=True)
+    try:
+        with torch.enable_grad():
+            plan = packer.plan(nonempty)
+            sel = list(range(len(nonempty)))
+            ids, cand, cnt, cu, longest = packer.pack(plan, sel)
+            ids_t, cand_t, cnt_t, cu_t = packer._to_device((ids, cand, cnt, cu), dev, 0)
+            with torch.autocast(device_type=dev.type, dtype=amp_dtype, enabled=dev.type == "cuda"):
+                z = model.forward_packed(ids_t, cand_t, cnt_t, cu_t, longest)
+            targets = torch.zeros_like(z, dtype=torch.float32)
+            if targets.numel() > 0:
+                targets[0] = 1.0
+            loss = F.binary_cross_entropy_with_logits(z.float(), targets)
+            loss.backward()
+        _cuda_sync(dev)
+
+        head_grad = model.head.weight.grad
+        enc_grads = [p.grad for p in model.enc.parameters() if p.requires_grad and p.grad is not None]
+        head_ok = head_grad is not None and bool(torch.isfinite(head_grad).all().item())
+        enc_ok = len(enc_grads) > 0 and all(bool(torch.isfinite(g).all().item()) for g in enc_grads)
+        loss_val = float(loss.detach().cpu().item())
+        ok = head_ok and enc_ok and (loss_val == loss_val)
+        return {
+            "packed_backward_ok": bool(ok),
+            "skipped": False,
+            "n_items": len(nonempty),
+            "n_candidates": int(z.numel()),
+            "amp_dtype": str(amp_dtype),
+            "loss": round(loss_val, 6),
+            "encoder_tensors_with_grad": len(enc_grads),
+            "head_grad_finite": head_ok,
+            "encoder_grads_finite": enc_ok,
+        }
+    finally:
+        model.zero_grad(set_to_none=True)
+        model.train(was_training)
+        _cuda_sync(dev)
 
 
 def compare_output_files(ref_path: str, cand_path: str, prob_tol: float = 1e-3) -> dict:
@@ -449,7 +624,7 @@ def compare_output_files(ref_path: str, cand_path: str, prob_tol: float = 1e-3) 
     max_prob_diff = 0.0
     mismatches = []
 
-    for i, (r, c) in enumerate(zip(ref_rows, cand_rows)):
+    for i, (r, c) in enumerate(zip(ref_rows, cand_rows, strict=True)):
         if r.get("id") != c.get("id"):
             exact_id_order = False
             mismatches.append({"index": i, "reason": "id_mismatch", "ref_id": r.get("id"), "cand_id": c.get("id")})
@@ -461,8 +636,13 @@ def compare_output_files(ref_path: str, cand_path: str, prob_tol: float = 1e-3) 
         if r_ids != c_ids:
             mismatches.append({"index": i, "id": r.get("id"), "reason": "ror_ids_mismatch", "ref": r_ids, "cand": c_ids})
             continue
+        if len(r_p) != len(c_p):
+            mismatches.append(
+                {"index": i, "id": r.get("id"), "reason": "prob_len_mismatch", "ref_len": len(r_p), "cand_len": len(c_p)}
+            )
+            continue
         exact_ror_ids += 1
-        row_diff = max((abs(float(a) - float(b)) for a, b in zip(r_p, c_p)), default=0.0)
+        row_diff = max((abs(float(a) - float(b)) for a, b in zip(r_p, c_p, strict=True)), default=0.0)
         if row_diff > max_prob_diff:
             max_prob_diff = row_diff
         if r_p == c_p:
@@ -507,18 +687,14 @@ def _run_subprocess(cmd: list[str], env: dict[str, str] | None = None) -> tuple[
 
 def measure_dedup_cache_corpus(
     corpus_rows: list[dict],
-    base_match_args: list[str],
+    single_match_args: list[str],
     chunk_size: int,
     dedup_cache: int,
     work_dir: str,
     python_exe: str = sys.executable,
     prob_tol: float = 1e-3,
 ) -> dict:
-    """Measure CLI cross-chunk --dedup-cache throughput and parity against --dedup-cache 0."""
-    parser_opts = build_match_parser()._option_string_actions
-    if "--dedup-cache" not in parser_opts:
-        return {"supported": False, "reason": "match.py CLI does not define --dedup-cache"}
-
+    """Measure CLI cross-chunk --dedup-cache wall-clock and steady-state throughput vs --dedup-cache 0."""
     in_path = os.path.join(work_dir, "dedup_corpus.jsonl")
     out_cached = os.path.join(work_dir, "dedup_cached.jsonl")
     out_nocache = os.path.join(work_dir, "dedup_nocache.jsonl")
@@ -527,34 +703,16 @@ def measure_dedup_cache_corpus(
     n_unique = len({r["text"] for r in corpus_rows})
 
     cmd_cached = [
-        python_exe,
-        "-m",
-        "funder_set_point.match",
-        "run",
-        *base_match_args,
-        "--input",
-        in_path,
-        "--out",
-        out_cached,
-        "--chunk-size",
-        str(chunk_size),
-        "--dedup-cache",
-        str(dedup_cache),
+        python_exe, "-m", "funder_set_point.match", "run",
+        *single_match_args,
+        "--input", in_path, "--out", out_cached,
+        "--chunk-size", str(chunk_size), "--dedup-cache", str(dedup_cache),
     ]
     cmd_nocache = [
-        python_exe,
-        "-m",
-        "funder_set_point.match",
-        "run",
-        *base_match_args,
-        "--input",
-        in_path,
-        "--out",
-        out_nocache,
-        "--chunk-size",
-        str(chunk_size),
-        "--dedup-cache",
-        "0",
+        python_exe, "-m", "funder_set_point.match", "run",
+        *single_match_args,
+        "--input", in_path, "--out", out_nocache,
+        "--chunk-size", str(chunk_size), "--dedup-cache", "0",
     ]
     wall_cached, stderr_cached = _run_subprocess(cmd_cached)
     wall_nocache, stderr_nocache = _run_subprocess(cmd_nocache)
@@ -563,7 +721,6 @@ def measure_dedup_cache_corpus(
     parity = compare_output_files(out_nocache, out_cached, prob_tol=prob_tol)
 
     return {
-        "supported": True,
         "n_assertions": n_rows,
         "n_unique_queries": n_unique,
         "chunk_size": chunk_size,
@@ -580,17 +737,18 @@ def measure_dedup_cache_corpus(
             "wall_assertions_per_second": round(n_rows / max(wall_nocache, 1e-9), 2),
             "chunk_assertions_per_second": round(n_rows / max(chunk_nocache, 1e-9), 2) if chunk_nocache > 0 else None,
         },
-        "chunk_speedup": round(chunk_nocache / chunk_cached, 3) if chunk_cached > 0 and chunk_nocache > 0 else None,
         "wall_speedup": round(wall_nocache / max(wall_cached, 1e-9), 3),
+        "chunk_speedup": round(chunk_nocache / chunk_cached, 3) if chunk_cached > 0 and chunk_nocache > 0 else None,
         "parity": parity,
     }
 
 
 def verify_sharded_equivalence(
     parity_rows: list[dict],
-    base_match_args: list[str],
+    single_match_args: list[str],
     work_dir: str,
     shards_script: str,
+    shard_match_args: list[str] | None = None,
     python_exe: str = sys.executable,
     shard_gpus: int = 1,
     shard_procs_per_gpu: int = 2,
@@ -603,8 +761,12 @@ def verify_sharded_equivalence(
     out_cont = os.path.join(work_dir, "parity_contiguous.jsonl")
     _write_jsonl(in_path, parity_rows)
 
-    worker_cmd = [python_exe, "-m", "funder_set_point.match", "run", *base_match_args]
-    _run_subprocess([*worker_cmd, "--input", in_path, "--out", out_single])
+    single_cmd = [python_exe, "-m", "funder_set_point.match", "run", *single_match_args]
+    worker_cmd = [
+        python_exe, "-m", "funder_set_point.match", "run",
+        *(single_match_args if shard_match_args is None else shard_match_args),
+    ]
+    _run_subprocess([*single_cmd, "--input", in_path, "--out", out_single])
 
     for partition, out_path, wsub in (
         ("hash", out_hash, "w_hash"),
@@ -612,22 +774,13 @@ def verify_sharded_equivalence(
     ):
         _run_subprocess(
             [
-                python_exe,
-                shards_script,
-                "--input",
-                in_path,
-                "--out",
-                out_path,
-                "--gpus",
-                str(shard_gpus),
-                "--procs-per-gpu",
-                str(shard_procs_per_gpu),
-                "--partition",
-                partition,
-                "--work-dir",
-                os.path.join(work_dir, wsub),
-                "--",
-                *worker_cmd,
+                python_exe, shards_script,
+                "--input", in_path, "--out", out_path,
+                "--gpus", str(shard_gpus),
+                "--procs-per-gpu", str(shard_procs_per_gpu),
+                "--partition", partition,
+                "--work-dir", os.path.join(work_dir, wsub),
+                "--", *worker_cmd,
             ]
         )
 
@@ -669,7 +822,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--retriever", default=DEFAULT_RETRIEVER_REPO, help="Retriever folder or Hub repository")
     ap.add_argument("--set-model", default=DEFAULT_SET_MODEL_REPO, help="Set model folder or Hub repository")
     ap.add_argument("--record-vectors", default=None, help="Optional cached ror_vectors.pt path")
-    ap.add_argument("--mode1-input", default=None, help="Mode 1 benchmark or query file (.jsonl/.jsonl.gz/.txt)")
+    ap.add_argument("--mode1-input", default=None, help="Mode 1 benchmark or query file (.jsonl/.jsonl.gz/.txt/.txt.gz)")
     ap.add_argument("--works-input", default=None, help="Contextual canonical works file (.jsonl/.jsonl.gz)")
     ap.add_argument("--mode1-limit", type=int, default=2000, help="Max unique Mode 1 strings to time (0 = all)")
     ap.add_argument("--corpus-size", type=int, default=10000, help="Repeated Mode 1 corpus size for --dedup-cache test")
@@ -691,6 +844,12 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--repeat", type=int, default=3)
     ap.add_argument("--device", default=None)
     ap.add_argument("--no-compile", action="store_true")
+    ap.add_argument(
+        "--verify-packed-backward",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Run 1 packed FA2 forward+backward autograd check on SetModel (default: enabled on CUDA + flash-attn)",
+    )
     ap.add_argument("--shard-gpus", type=int, default=1)
     ap.add_argument("--shard-procs-per-gpu", type=int, default=2)
     ap.add_argument("--skip-shard-parity", action="store_true")
@@ -780,34 +939,51 @@ def main(argv: list[str] | None = None) -> int:
         cand_parity = verify_candidate_equivalence(matcher, parity_items)
         report["parity"]["candidate_equivalence"] = cand_parity
 
-    base_match_args = [
-        "--records",
-        records_dir,
-        "--retriever",
-        a.retriever,
-        "--set-model",
-        a.set_model,
-        "--dense-k",
-        str(a.dense_k),
-        "--cap",
-        str(a.cap),
-        "--seed",
-        str(a.seed),
-        "--batch-size",
-        str(a.batch_size),
-        "--batch-tokens",
-        str(a.batch_tokens),
-        "--workers",
-        str(max(1, a.workers // max(1, a.shard_gpus * a.shard_procs_per_gpu))),
-    ]
-    if lookups_dir:
-        base_match_args.extend(["--lookups", lookups_dir])
-    if a.record_vectors:
-        base_match_args.extend(["--record-vectors", a.record_vectors])
-    if a.device:
-        base_match_args.extend(["--device", a.device])
-    if a.no_compile:
-        base_match_args.append("--no-compile")
+        should_check_backward = (
+            a.verify_packed_backward
+            if a.verify_packed_backward is not None
+            else bool(matcher.set_model is not None and getattr(matcher.set_model, "packed", False))
+        )
+        if should_check_backward:
+            sample_norm = []
+            for idx, item in enumerate(parity_items[:4]):
+                sample_norm.extend(_normalize_item(item, idx, matcher.blocked_fundrefs))
+            sample_qs, sample_cands = matcher._candidates_from_normalized(sample_norm)
+            pb_res = verify_packed_backward(matcher, list(zip(sample_qs, sample_cands, strict=True)))
+            report["parity"]["packed_backward"] = pb_res
+            report["packed_backward_ok"] = bool(pb_res["packed_backward_ok"])
+
+    single_match_args = _build_match_cli_args(
+        records_dir=records_dir,
+        lookups_dir=lookups_dir,
+        retriever=a.retriever,
+        set_model=a.set_model,
+        record_vectors=a.record_vectors,
+        dense_k=a.dense_k,
+        cap=a.cap,
+        seed=a.seed,
+        batch_size=a.batch_size,
+        batch_tokens=a.batch_tokens,
+        workers=a.workers,
+        device=a.device,
+        no_compile=a.no_compile,
+    )
+    per_shard_workers = max(1, a.workers // max(1, a.shard_gpus * a.shard_procs_per_gpu))
+    shard_match_args = _build_match_cli_args(
+        records_dir=records_dir,
+        lookups_dir=lookups_dir,
+        retriever=a.retriever,
+        set_model=a.set_model,
+        record_vectors=a.record_vectors,
+        dense_k=a.dense_k,
+        cap=a.cap,
+        seed=a.seed,
+        batch_size=a.batch_size,
+        batch_tokens=a.batch_tokens,
+        workers=per_shard_workers,
+        device=_normalize_shard_device(a.device),
+        no_compile=a.no_compile,
+    )
 
     shards_script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "shards.py")
     with tempfile.TemporaryDirectory(prefix="funder_bench_") as tmp_dir:
@@ -815,7 +991,7 @@ def main(argv: list[str] | None = None) -> int:
             corpus_rows = build_repeated_corpus(mode1_rows, mode1_weights, size=a.corpus_size, seed=a.seed)
             report["mode1_corpus_dedup_cache"] = measure_dedup_cache_corpus(
                 corpus_rows,
-                base_match_args=base_match_args,
+                single_match_args=single_match_args,
                 chunk_size=a.corpus_chunk_size,
                 dedup_cache=a.dedup_cache,
                 work_dir=tmp_dir,
@@ -825,7 +1001,8 @@ def main(argv: list[str] | None = None) -> int:
         if not a.skip_shard_parity and parity_items:
             report["parity"]["sharded_equivalence"] = verify_sharded_equivalence(
                 parity_items,
-                base_match_args=base_match_args,
+                single_match_args=single_match_args,
+                shard_match_args=shard_match_args,
                 work_dir=tmp_dir,
                 shards_script=shards_script,
                 shard_gpus=a.shard_gpus,
@@ -840,11 +1017,14 @@ def main(argv: list[str] | None = None) -> int:
 
     if not report["parity"]["candidate_equivalence"]["passed"]:
         raise SystemExit("Candidate equivalence verification failed")
+    pb_res = report["parity"].get("packed_backward")
+    if pb_res is not None and not pb_res["packed_backward_ok"]:
+        raise SystemExit(f"Packed FA2 backward verification failed: {pb_res.get('reason', 'invalid gradients')}")
     shard_res = report["parity"].get("sharded_equivalence")
     if shard_res is not None and not shard_res["passed"]:
         raise SystemExit("Sharded output equivalence verification failed")
     dedup_res = report.get("mode1_corpus_dedup_cache")
-    if dedup_res and dedup_res.get("supported") and not dedup_res["parity"]["passed"]:
+    if dedup_res is not None and not dedup_res["parity"]["passed"]:
         raise SystemExit("Dedup-cache output parity verification failed")
     return 0
 

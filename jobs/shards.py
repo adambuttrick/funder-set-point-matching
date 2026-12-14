@@ -20,34 +20,25 @@ import gzip
 import json
 import os
 import shutil
+import signal
 import struct
 import subprocess
 import sys
+import tempfile
 import threading
+import time
 import zlib
+
+_SRC_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src")
+if _SRC_DIR not in sys.path and os.path.isdir(_SRC_DIR):
+    sys.path.insert(0, _SRC_DIR)
+
+from funder_set_point.match_io import _STRUCTURED_QUERY_FIELDS
 
 try:
     import orjson as _orjson
 except ImportError:
     _orjson = None
-
-_STRUCTURED_QUERY_FIELDS = (
-    "name",
-    "funder_name",
-    "scheme",
-    "funding_scheme",
-    "award_ids",
-    "award_title",
-    "siblings",
-    "work_countries",
-    "work_affiliations",
-    "work_affiliation_rors",
-    "work_language",
-    "work_type",
-    "work_venue",
-    "work_title",
-    "funding_statement",
-)
 
 _CONTEXTUAL_QUERY_FIELDS = (
     "siblings",
@@ -95,7 +86,7 @@ def gpu_devices(n_gpus: int, env: dict[str, str] | None = None) -> list[str]:
         raise SystemExit(f"--gpus must be at least 1 (got {n_gpus})")
     environ = os.environ if env is None else env
     raw = environ.get("CUDA_VISIBLE_DEVICES")
-    if raw is None or not raw.strip():
+    if raw is None:
         return [str(i) for i in range(n_gpus)]
     visible = [
         tok
@@ -124,11 +115,45 @@ def _order_width(n_parts: int) -> int:
     return 4
 
 
+def _make_temp_path(target_path: str) -> str:
+    parent = os.path.dirname(os.path.abspath(target_path))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    with tempfile.NamedTemporaryFile(
+        dir=parent,
+        prefix=f".{os.path.basename(target_path)}.",
+        suffix=".tmp",
+        delete=False,
+    ) as fp:
+        return fp.name
+
+
 def _write_json_atomic(path: str, payload: dict) -> None:
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as fp:
-        json.dump(payload, fp)
-    os.replace(tmp, path)
+    parent = os.path.dirname(os.path.abspath(path))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    tmp: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=parent,
+            prefix=f".{os.path.basename(path)}.",
+            suffix=".tmp",
+            delete=False,
+        ) as fp:
+            tmp = fp.name
+            json.dump(payload, fp)
+            fp.flush()
+            with contextlib.suppress(OSError):
+                os.fsync(fp.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        if tmp is not None:
+            with contextlib.suppress(OSError):
+                if os.path.exists(tmp):
+                    os.unlink(tmp)
+        raise
 
 
 def _clear_dir(path: str) -> None:
@@ -138,6 +163,16 @@ def _clear_dir(path: str) -> None:
             shutil.rmtree(entry)
         else:
             os.remove(entry)
+
+
+def _cleanup_work_dir(work_dir: str, parts_dir: str, inputs: list[str], work_plan_path: str) -> None:
+    if os.path.abspath(work_dir) == os.path.abspath(parts_dir):
+        return
+    for p in (*inputs, work_plan_path):
+        with contextlib.suppress(FileNotFoundError, OSError):
+            os.unlink(p)
+    with contextlib.suppress(OSError):
+        os.rmdir(work_dir)
 
 
 def _has_work_context(wc) -> bool:
@@ -155,7 +190,7 @@ def _prepare_jsonl_row(
     text_field: str,
     id_field: str,
 ) -> tuple[int, str | None, str]:
-    """Return `(m_out, shard_line, hash_key)` matching `funder_set_point.match._normalize_item`."""
+    """Return `(m_out, shard_line, hash_key)` matching `funder_set_point.match_io._normalize_item`."""
     if not isinstance(row, dict):
         raise ValueError(f"Expected JSON object at non-blank row {row_idx}, got {type(row).__name__}")
 
@@ -179,7 +214,7 @@ def _prepare_jsonl_row(
             rec_id = row.get("record_id") or row.get(id_field)
             hash_key = str(rec_id) if rec_id else clean_raw
 
-        # Mirror match.py:279 `str(item.get("record_id") or item.get(id_field) or idx)`.
+        # Mirror _normalize_item fallback `str(item.get("record_id") or item.get(id_field) or idx)`.
         if not row.get("record_id") and not row.get(id_field):
             patched = dict(row)
             patched["record_id"] = str(row_idx)
@@ -215,7 +250,7 @@ def _prepare_jsonl_row(
         raw_text = row.get(text_field)
         hash_key = str(raw_text) if raw_text is not None else clean_raw
 
-    # Mirror match.py:290 `item.get(id_field) if item.get(id_field) is not None else (item.get("record_id") or idx)`.
+    # Mirror _normalize_item fallback `item.get(id_field) if not None else (item.get("record_id") or idx)`.
     if row.get(id_field) is None and not row.get("record_id"):
         patched = dict(row)
         patched[id_field] = str(row_idx)
@@ -223,6 +258,45 @@ def _prepare_jsonl_row(
     else:
         out_line = clean_raw + "\n"
     return 1, out_line, hash_key
+
+
+def _iter_shardable_rows(
+    input_path: str,
+    text_field: str = "text",
+    id_field: str = "id",
+    *,
+    track_bytes: bool = False,
+):
+    """Yield `(m_out, out_line, hash_key, bytes_read)` for each row in `input_path`."""
+    is_txt = _is_txt_path(input_path)
+    row_idx = 0
+    bytes_read = 0
+    if track_bytes:
+        src_ctx = open(input_path, "rb")
+    elif input_path.endswith(".gz"):
+        src_ctx = gzip.open(input_path, "rt", encoding="utf-8")
+    else:
+        src_ctx = open(input_path, encoding="utf-8")
+
+    with src_ctx as src:
+        for raw in src:
+            if track_bytes:
+                bytes_read += len(raw)
+                line = raw.decode("utf-8")
+            else:
+                line = raw
+            if is_txt:
+                raw_text = line.rstrip("\r\n")
+                yield 1, _dumps_line({id_field: str(row_idx), text_field: raw_text}), raw_text, bytes_read
+                row_idx += 1
+            elif not line.strip():
+                if track_bytes:
+                    yield 0, None, "", bytes_read
+            else:
+                m_out, out_line, hash_key = _prepare_jsonl_row(_loads(line), line, row_idx, text_field, id_field)
+                row_idx += 1
+                if m_out > 0 or track_bytes:
+                    yield m_out, out_line, hash_key, bytes_read
 
 
 def count_expected_output_rows(path: str) -> int:
@@ -266,58 +340,58 @@ def cut_hash(
     order_path: str,
     text_field: str = "text",
     id_field: str = "id",
+    *,
+    expected_plan: dict | None = None,
 ) -> tuple[list[str], int, list[int]]:
     """Stream `path` once into hash-partitioned shard inputs and write `order.bin` with output multiplicities."""
     os.makedirs(work_dir, exist_ok=True)
     paths = _input_shard_paths(work_dir, n_parts)
-    is_txt = _is_txt_path(path)
     part_counts = [0] * n_parts
     width = _order_width(n_parts)
-    order_tmp = order_path + ".tmp"
+    order_tmp = _make_temp_path(order_path)
     buf = bytearray()
     n_out = 0
-    row_idx = 0
 
-    with contextlib.ExitStack() as stack:
-        files = [stack.enter_context(open(p, "w", encoding="utf-8")) for p in paths]
-        order_fp = stack.enter_context(open(order_tmp, "wb"))
-        for line in lines(path):
-            if is_txt:
-                raw_text = line.rstrip("\r\n")
-                out_line = _dumps_line({id_field: str(row_idx), text_field: raw_text})
-                hash_key = raw_text
-                m_out = 1
-                row_idx += 1
-            else:
-                if not line.strip():
+    try:
+        with contextlib.ExitStack() as stack:
+            files = [stack.enter_context(open(p, "w", encoding="utf-8")) for p in paths]
+            order_fp = stack.enter_context(open(order_tmp, "wb"))
+            for m_out, out_line, hash_key, _ in _iter_shardable_rows(path, text_field, id_field):
+                if m_out == 0 or out_line is None:
                     continue
-                row = _loads(line)
-                m_out, out_line, hash_key = _prepare_jsonl_row(row, line, row_idx, text_field, id_field)
-                row_idx += 1
-                if m_out == 0:
-                    continue
-
-            part = zlib.crc32(hash_key.encode("utf-8")) % n_parts
-            files[part].write(out_line)
-            part_counts[part] += m_out
-            n_out += m_out
-            if width == 1:
-                if m_out == 1:
-                    buf.append(part)
+                part = zlib.crc32(hash_key.encode("utf-8")) % n_parts
+                files[part].write(out_line)
+                part_counts[part] += m_out
+                n_out += m_out
+                if width == 1:
+                    if m_out == 1:
+                        buf.append(part)
+                    else:
+                        buf.extend(bytes((part,)) * m_out)
                 else:
-                    buf.extend(bytes((part,)) * m_out)
-            else:
-                part_bytes = part.to_bytes(width, "little")
-                if m_out == 1:
-                    buf.extend(part_bytes)
-                else:
-                    buf.extend(part_bytes * m_out)
-            if len(buf) >= 65536:
+                    part_bytes = part.to_bytes(width, "little")
+                    if m_out == 1:
+                        buf.extend(part_bytes)
+                    else:
+                        buf.extend(part_bytes * m_out)
+                if len(buf) >= 65536:
+                    order_fp.write(buf)
+                    buf.clear()
+            if buf:
                 order_fp.write(buf)
-                buf.clear()
-        if buf:
-            order_fp.write(buf)
-    os.replace(order_tmp, order_path)
+            order_fp.flush()
+            with contextlib.suppress(OSError):
+                os.fsync(order_fp.fileno())
+        if expected_plan is not None:
+            if expected_plan.get("rows") != n_out or expected_plan.get("part_rows") != part_counts:
+                raise SystemExit(f"existing plan does not match {path}: remove parts dir to restart")
+        os.replace(order_tmp, order_path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            if os.path.exists(order_tmp):
+                os.unlink(order_tmp)
+        raise
+
     print(f"{n_out} output rows in {n_parts} parts (hash): {part_counts}", file=sys.stderr)
     return paths, n_out, part_counts
 
@@ -332,7 +406,6 @@ def cut_contiguous(
     """Split `path` into contiguous shard inputs while preserving fallback IDs and exact output counts."""
     os.makedirs(work_dir, exist_ok=True)
     paths = _input_shard_paths(work_dir, n_parts)
-    is_txt = _is_txt_path(path)
     part_counts = [0] * n_parts
 
     if not path.endswith(".gz"):
@@ -344,30 +417,13 @@ def cut_contiguous(
             return paths, 0, part_counts
 
         n_out = 0
-        row_idx = 0
-        bytes_read = 0
         part = 0
         with contextlib.ExitStack() as stack:
             files = [stack.enter_context(open(p, "w", encoding="utf-8")) for p in paths]
-            src = stack.enter_context(open(path, "rb"))
-            for raw_bytes in src:
-                bytes_read += len(raw_bytes)
-                line = raw_bytes.decode("utf-8")
-                if is_txt:
-                    raw_text = line.rstrip("\r\n")
-                    out_line = _dumps_line({id_field: str(row_idx), text_field: raw_text})
-                    m_out = 1
-                    row_idx += 1
-                else:
-                    if not line.strip():
-                        while part + 1 < n_parts and bytes_read >= size * (part + 1) // n_parts:
-                            part += 1
-                        continue
-                    row = _loads(line)
-                    m_out, out_line, _ = _prepare_jsonl_row(row, line, row_idx, text_field, id_field)
-                    row_idx += 1
-
-                if m_out > 0:
+            for m_out, out_line, _, bytes_read in _iter_shardable_rows(
+                path, text_field, id_field, track_bytes=True
+            ):
+                if m_out > 0 and out_line is not None:
                     files[part].write(out_line)
                     part_counts[part] += m_out
                     n_out += m_out
@@ -384,23 +440,11 @@ def cut_contiguous(
         return paths, 0, part_counts
 
     out_seen = 0
-    row_idx = 0
     part = 0
     with contextlib.ExitStack() as stack:
         files = [stack.enter_context(open(p, "w", encoding="utf-8")) for p in paths]
-        for line in lines(path):
-            if is_txt:
-                raw_text = line.rstrip("\r\n")
-                out_line = _dumps_line({id_field: str(row_idx), text_field: raw_text})
-                m_out = 1
-                row_idx += 1
-            else:
-                if not line.strip():
-                    continue
-                row = _loads(line)
-                m_out, out_line, _ = _prepare_jsonl_row(row, line, row_idx, text_field, id_field)
-                row_idx += 1
-            if m_out == 0:
+        for m_out, out_line, _, _ in _iter_shardable_rows(path, text_field, id_field):
+            if m_out == 0 or out_line is None:
                 continue
             while part + 1 < n_parts and out_seen >= total_out * (part + 1) // n_parts:
                 part += 1
@@ -434,6 +478,9 @@ def join_hash(outs: list[str], order_path: str, tmp_out: str, n_parts: int, n_ou
         for i, r in enumerate(readers):
             if r.readline():
                 raise SystemExit(f"shard {i} has extra rows while joining {tmp_out}")
+        w.flush()
+        with contextlib.suppress(OSError):
+            os.fsync(w.fileno())
     if written != n_out:
         raise SystemExit(f"order.bin had {written} entries, expected {n_out}")
 
@@ -441,7 +488,7 @@ def join_hash(outs: list[str], order_path: str, tmp_out: str, n_parts: int, n_ou
 def join_contiguous(outs: list[str], tmp_out: str, part_counts: list[int]) -> None:
     """Concatenate contiguous shard outputs while verifying per-shard output row counts."""
     with open(tmp_out, "wb") as w:
-        for i, (out, expected) in enumerate(zip(outs, part_counts)):
+        for i, (out, expected) in enumerate(zip(outs, part_counts, strict=True)):
             part_written = 0
             saw_any = False
             last = 0
@@ -456,6 +503,9 @@ def join_contiguous(outs: list[str], tmp_out: str, part_counts: list[int]) -> No
                 part_written += 1
             if part_written != expected:
                 raise SystemExit(f"shard {i} wrote {part_written} rows, expected {expected}")
+        w.flush()
+        with contextlib.suppress(OSError):
+            os.fsync(w.fileno())
 
 
 def _can_reuse_work(
@@ -491,13 +541,58 @@ def _can_reuse_work(
     return True
 
 
-def build_worker_cmd(base_cmd: list[str], inp: str, out: str) -> list[str]:
-    """Bind per-shard input and output paths to `base_cmd`."""
+def _validate_existing_plan(
+    plan_path: str,
+    parts_dir: str,
+    abs_input: str,
+    gpus: int,
+    procs_per_gpu: int,
+    total_parts: int,
+    partition: str,
+    text_field: str,
+    id_field: str,
+) -> dict:
+    try:
+        with open(plan_path, encoding="utf-8") as fp:
+            existing_plan = json.load(fp)
+    except (OSError, ValueError) as exc:
+        raise SystemExit(f"{plan_path} is unreadable ({exc}): remove {parts_dir} to restart")
+    if (
+        not isinstance(existing_plan, dict)
+        or existing_plan.get("input") != abs_input
+        or (existing_plan.get("gpus") is not None and existing_plan.get("gpus") != gpus)
+        or existing_plan.get("procs_per_gpu", 1) != procs_per_gpu
+        or existing_plan.get("parts") != total_parts
+        or existing_plan.get("partition") != partition
+        or existing_plan.get("text_field", "text") != text_field
+        or existing_plan.get("id_field", "id") != id_field
+    ):
+        raise SystemExit(
+            f"{parts_dir} was made for another input, partition mode, or shard shape: "
+            f"remove it, or use the same --gpus, --procs-per-gpu and --partition"
+        )
+    return existing_plan
+
+
+def build_worker_cmd(
+    base_cmd: list[str],
+    inp: str,
+    out: str,
+    *,
+    text_field: str | None = None,
+    id_field: str | None = None,
+) -> list[str]:
+    """Bind per-shard input and output paths (plus optional forwarded field flags) to `base_cmd`."""
     if any("{input}" in tok or "{out}" in tok for tok in base_cmd):
-        return [tok.replace("{input}", inp).replace("{out}", out) for tok in base_cmd]
-    cmd = [*base_cmd, "--input", inp, "--out", out]
-    if "--resume" not in base_cmd:
-        cmd.append("--resume")
+        cmd = [tok.replace("{input}", inp).replace("{out}", out) for tok in base_cmd]
+    else:
+        cmd = [*base_cmd, "--input", inp, "--out", out]
+        if "--resume" not in base_cmd:
+            cmd.append("--resume")
+    if text_field is not None:
+        cmd.extend(["--text-field", text_field])
+    if id_field is not None:
+        cmd.extend(["--id-field", id_field])
     return cmd
 
 
@@ -507,9 +602,27 @@ def relay(proc, tag: str) -> None:
         sys.stderr.write(f"[{tag}] {line}")
 
 
+def _reap_children(launched: list[tuple[int, subprocess.Popen]], timeout: float = 5.0) -> None:
+    for _, proc in launched:
+        if proc.poll() is None:
+            with contextlib.suppress(OSError):
+                proc.terminate()
+    deadline = time.monotonic() + timeout
+    for _, proc in launched:
+        if proc.poll() is None:
+            remaining = max(0.0, deadline - time.monotonic())
+            try:
+                proc.wait(timeout=remaining)
+            except subprocess.TimeoutExpired:
+                with contextlib.suppress(OSError):
+                    proc.kill()
+                with contextlib.suppress(OSError):
+                    proc.wait(timeout=5.0)
+
+
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    ap.add_argument("--input", required=True, help="Input .txt, .jsonl, or .jsonl.gz file")
+    ap.add_argument("--input", required=True, help="Input .txt(.gz) or .jsonl(.gz) file")
     ap.add_argument("--out", required=True, help="Output .jsonl path (must not end in .gz)")
     ap.add_argument("--gpus", type=int, required=True, help="Number of GPUs to shard across")
     ap.add_argument("--procs-per-gpu", type=int, default=1, help="Worker processes to run on each GPU")
@@ -529,6 +642,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Directory for sharded input parts (default: <out>.parts)",
     )
     ap.add_argument("--python", default=sys.executable, help="Python executable used when worker command omits one")
+    ap.add_argument("--check-plan", action="store_true", help="Validate existing plan.json and exit without running workers")
     ap.add_argument("worker_cmd", nargs=argparse.REMAINDER, help="-- CMD [ARGS...] worker command")
     return ap
 
@@ -544,23 +658,41 @@ def main(argv: list[str] | None = None) -> None:
     else:
         base_cmd = list(cmd_args)
 
-    fields = argparse.ArgumentParser(add_help=False)
-    fields.add_argument("--text-field", default="text")
-    fields.add_argument("--id-field", default="id")
+    fields = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    fields.add_argument("--text-field", default=None)
+    fields.add_argument("--id-field", default=None)
     parsed_fields, _ = fields.parse_known_args(base_cmd)
-    text_field = a.text_field if a.text_field is not None else parsed_fields.text_field
-    id_field = a.id_field if a.id_field is not None else parsed_fields.id_field
+    if a.text_field is not None and parsed_fields.text_field is not None and a.text_field != parsed_fields.text_field:
+        raise SystemExit(
+            f"--text-field {a.text_field!r} conflicts with worker command --text-field {parsed_fields.text_field!r}"
+        )
+    if a.id_field is not None and parsed_fields.id_field is not None and a.id_field != parsed_fields.id_field:
+        raise SystemExit(
+            f"--id-field {a.id_field!r} conflicts with worker command --id-field {parsed_fields.id_field!r}"
+        )
+    text_field = a.text_field if a.text_field is not None else (
+        parsed_fields.text_field if parsed_fields.text_field is not None else "text"
+    )
+    id_field = a.id_field if a.id_field is not None else (
+        parsed_fields.id_field if parsed_fields.id_field is not None else "id"
+    )
+    forward_text_field = a.text_field if (a.text_field is not None and parsed_fields.text_field is None) else None
+    forward_id_field = a.id_field if (a.id_field is not None and parsed_fields.id_field is None) else None
 
     if a.out.endswith(".gz"):
         raise SystemExit("--out must not be gzip (sharded workers use --resume)")
-    devices = visible_devices(a.gpus, a.procs_per_gpu)
-    total_parts = a.gpus * a.procs_per_gpu
+    if a.gpus < 1:
+        raise SystemExit(f"--gpus must be at least 1 (got {a.gpus})")
+    if a.procs_per_gpu < 1:
+        raise SystemExit(f"--procs-per-gpu must be at least 1 (got {a.procs_per_gpu})")
 
+    total_parts = a.gpus * a.procs_per_gpu
     parts_dir = a.out + ".parts"
     work_dir = a.work_dir if a.work_dir is not None else parts_dir
-    out_dir = os.path.dirname(os.path.abspath(a.out))
-    if out_dir:
-        os.makedirs(out_dir, exist_ok=True)
+    plan_path = os.path.join(parts_dir, "plan.json")
+    order_path = os.path.join(parts_dir, "order.bin")
+    work_plan_path = os.path.join(work_dir, "work_plan.json")
+    abs_input = os.path.abspath(a.input)
 
     if os.path.exists(a.out):
         expected = count_expected_output_rows(a.input)
@@ -568,35 +700,33 @@ def main(argv: list[str] | None = None) -> None:
         if not partial and done == expected:
             print(f"{a.out} is complete: nothing to do", file=sys.stderr)
             shutil.rmtree(parts_dir, ignore_errors=True)
+            _cleanup_work_dir(work_dir, parts_dir, _input_shard_paths(work_dir, total_parts), work_plan_path)
             return
         raise SystemExit(
             f"{a.out} has {done} of {expected} complete rows (from a single-process run?): "
             f"continue with one process or remove it"
         )
 
+    if a.check_plan:
+        if os.path.exists(plan_path):
+            _validate_existing_plan(
+                plan_path, parts_dir, abs_input, a.gpus, a.procs_per_gpu,
+                total_parts, a.partition, text_field, id_field,
+            )
+        return
+
+    devices = visible_devices(a.gpus, a.procs_per_gpu)
+    out_dir = os.path.dirname(os.path.abspath(a.out))
+    if out_dir:
+        os.makedirs(out_dir, exist_ok=True)
     os.makedirs(parts_dir, exist_ok=True)
-    plan_path = os.path.join(parts_dir, "plan.json")
-    order_path = os.path.join(parts_dir, "order.bin")
-    work_plan_path = os.path.join(work_dir, "work_plan.json")
-    abs_input = os.path.abspath(a.input)
 
     existing_plan = None
     if os.path.exists(plan_path):
-        with open(plan_path, encoding="utf-8") as fp:
-            existing_plan = json.load(fp)
-        if (
-            existing_plan.get("input") != abs_input
-            or (existing_plan.get("gpus") is not None and existing_plan.get("gpus") != a.gpus)
-            or existing_plan.get("procs_per_gpu", 1) != a.procs_per_gpu
-            or existing_plan.get("parts") != total_parts
-            or existing_plan.get("partition") != a.partition
-            or existing_plan.get("text_field", "text") != text_field
-            or existing_plan.get("id_field", "id") != id_field
-        ):
-            raise SystemExit(
-                f"{parts_dir} was made for another input, partition mode, or shard shape: "
-                f"remove it, or use the same --gpus, --procs-per-gpu and --partition"
-            )
+        existing_plan = _validate_existing_plan(
+            plan_path, parts_dir, abs_input, a.gpus, a.procs_per_gpu,
+            total_parts, a.partition, text_field, id_field,
+        )
     else:
         # Remove leftover shard artifacts from a run interrupted before plan.json was written.
         _clear_dir(parts_dir)
@@ -611,20 +741,31 @@ def main(argv: list[str] | None = None) -> None:
         os.makedirs(work_dir, exist_ok=True)
         if a.partition == "hash":
             inputs, n_out, part_counts = cut_hash(
-                a.input, total_parts, work_dir, order_path, text_field=text_field, id_field=id_field
+                a.input, total_parts, work_dir, order_path,
+                text_field=text_field, id_field=id_field, expected_plan=existing_plan,
             )
         else:
             inputs, n_out, part_counts = cut_contiguous(
                 a.input, total_parts, work_dir, text_field=text_field, id_field=id_field
             )
-        if existing_plan is not None:
-            if existing_plan.get("rows") != n_out or existing_plan.get("part_rows") != part_counts:
-                raise SystemExit(f"{parts_dir} plan does not match {a.input}: remove {parts_dir} to restart")
+            if existing_plan is not None:
+                if existing_plan.get("rows") != n_out or existing_plan.get("part_rows") != part_counts:
+                    raise SystemExit(f"{parts_dir} plan does not match {a.input}: remove {parts_dir} to restart")
         if n_out == 0:
-            tmp_out = a.out + ".tmp"
-            open(tmp_out, "wb").close()
-            os.replace(tmp_out, a.out)
+            tmp_out = _make_temp_path(a.out)
+            try:
+                with open(tmp_out, "wb") as fp:
+                    fp.flush()
+                    with contextlib.suppress(OSError):
+                        os.fsync(fp.fileno())
+                os.replace(tmp_out, a.out)
+            except BaseException:
+                with contextlib.suppress(OSError):
+                    if os.path.exists(tmp_out):
+                        os.unlink(tmp_out)
+                raise
             shutil.rmtree(parts_dir, ignore_errors=True)
+            _cleanup_work_dir(work_dir, parts_dir, inputs, work_plan_path)
             print(f"{a.out}: 0 rows", file=sys.stderr)
             return
         want = {
@@ -643,34 +784,67 @@ def main(argv: list[str] | None = None) -> None:
             _write_json_atomic(plan_path, want)
 
     outs = [os.path.join(parts_dir, f"part-{i:02d}.jsonl") for i in range(total_parts)]
-    launched, threads = [], []
-    for i, (inp, out, count) in enumerate(zip(inputs, outs, part_counts)):
-        if count == 0:
-            open(out, "wb").close()
-            continue
-        cmd = build_worker_cmd(base_cmd, inp, out)
-        env = dict(os.environ, CUDA_VISIBLE_DEVICES=devices[i])
-        proc = subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-        tag = f"gpu {i // a.procs_per_gpu}.{i % a.procs_per_gpu}" if a.procs_per_gpu > 1 else f"gpu {i}"
-        t = threading.Thread(target=relay, args=(proc, tag), daemon=True)
-        t.start()
-        launched.append((i, proc))
-        threads.append(t)
+    launched: list[tuple[int, subprocess.Popen]] = []
+    threads: list[threading.Thread] = []
+    prev_sigterm = None
+    in_main_thread = threading.current_thread() is threading.main_thread()
 
-    codes = [p.wait() for _, p in launched]
+    def _on_sigterm(_signum, _frame):
+        raise SystemExit(143)
+
+    if in_main_thread:
+        prev_sigterm = signal.signal(signal.SIGTERM, _on_sigterm)
+    try:
+        for i, (inp, out, count) in enumerate(zip(inputs, outs, part_counts, strict=True)):
+            if count == 0:
+                open(out, "wb").close()
+                continue
+            if os.path.exists(out):
+                done_rows, has_partial = _count_complete_lines(out)
+                if not has_partial and done_rows == count:
+                    print(f"shard {i}: already complete ({count} rows), skipping worker", file=sys.stderr)
+                    continue
+            cmd = build_worker_cmd(
+                base_cmd, inp, out, text_field=forward_text_field, id_field=forward_id_field
+            )
+            env = dict(os.environ, CUDA_VISIBLE_DEVICES=devices[i])
+            proc = subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            launched.append((i, proc))
+            tag = f"gpu {i // a.procs_per_gpu}.{i % a.procs_per_gpu}" if a.procs_per_gpu > 1 else f"gpu {i}"
+            t = threading.Thread(target=relay, args=(proc, tag), daemon=True)
+            t.start()
+            threads.append(t)
+
+        codes = [p.wait() for _, p in launched]
+    except BaseException:
+        _reap_children(launched)
+        for t in threads:
+            t.join(timeout=2.0)
+        raise
+    finally:
+        if in_main_thread and prev_sigterm is not None:
+            signal.signal(signal.SIGTERM, prev_sigterm)
+
     for t in threads:
         t.join()
     if any(codes):
-        failed = [i for (i, _), c in zip(launched, codes) if c]
+        failed = [i for (i, _), c in zip(launched, codes, strict=True) if c]
         raise SystemExit(f"match failed on shards {failed} (exit codes {codes})")
 
-    tmp_out = a.out + ".tmp"
-    if a.partition == "hash":
-        join_hash(outs, order_path, tmp_out, total_parts, n_out)
-    else:
-        join_contiguous(outs, tmp_out, part_counts)
-    os.replace(tmp_out, a.out)
+    tmp_out = _make_temp_path(a.out)
+    try:
+        if a.partition == "hash":
+            join_hash(outs, order_path, tmp_out, total_parts, n_out)
+        else:
+            join_contiguous(outs, tmp_out, part_counts)
+        os.replace(tmp_out, a.out)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            if os.path.exists(tmp_out):
+                os.unlink(tmp_out)
+        raise
     shutil.rmtree(parts_dir)
+    _cleanup_work_dir(work_dir, parts_dir, inputs, work_plan_path)
     print(f"{a.out}: {n_out} rows", file=sys.stderr)
 
 
