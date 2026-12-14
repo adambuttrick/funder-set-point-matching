@@ -12,6 +12,7 @@ Modes:
               candidates up to `--cap`, in a fixed random order for each query.
   answer      Reads candidate rows (`--input`) and writes `{id, ror_ids, p}` for candidates with `p >= threshold`.
   run         Generates candidates, then runs the set model.
+  retriever   Builds or verifies `--record-vectors` atomically and exits without loading the set model.
 
 `--input` accepts `.txt` (one funder string per line), flat or structured query `.jsonl`/`.jsonl.gz`,
 or canonical work-record `.jsonl`/`.jsonl.gz` (`{record_id, assertions: [...]}`). Input streams in
@@ -21,10 +22,13 @@ incomplete trailing line of `--out` and processes the remaining input items.
 from __future__ import annotations
 
 import argparse
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 import contextlib
+import gc
 import gzip
 import hashlib
+import inspect
 import io
 import itertools
 import json
@@ -39,20 +43,43 @@ import uuid
 
 from funder_set_point.data_loader import (
     ModeIsolatedCandidateGenerator,
-    _resolve_dedup_rors,
+    _is_blocked_fundref_aid,
     format_compact_ror_card,
     load_all_blocked_fundref_ids,
     serialize_mode_query,
 )
 from funder_set_point.hub_set_model import SetMatcher, format_query
 from funder_set_point.records import default_root_dir, resolve_ror
-from funder_set_point.serialize import best_available_mode
+from funder_set_point.serialize import UPSTREAM_ID_ASSERTION_SOURCES, best_available_mode
+
+try:
+    import orjson as _orjson
+except ImportError:
+    _orjson = None
+
+
+def _dumps_line(row: dict) -> str:
+    if _orjson is not None:
+        return _orjson.dumps(row).decode("utf-8") + "\n"
+    return json.dumps(row, ensure_ascii=False) + "\n"
+
 
 DEFAULT_RETRIEVER_REPO = "adambuttrick/funder-set-point-retriever-e5-base"
 DEFAULT_SET_MODEL_REPO = "adambuttrick/funder-set-point-set-model-mmbert-base"
 
 _FORK_CAND_GENS: dict[str, ModeIsolatedCandidateGenerator] = {}
 _WORKER_CAND_GEN: ModeIsolatedCandidateGenerator | None = None
+_WORKER_TWO_PHASE: bool = False
+
+
+def _supports_two_phase(cand_gen) -> bool:
+    fn = getattr(cand_gen, "generate_lexical_and_heuristic_candidates", None)
+    if fn is None:
+        return False
+    try:
+        return "phase" in inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
 
 
 def _can_use_fork() -> bool:
@@ -76,24 +103,53 @@ def _init_lex_worker(
     blocked_fundrefs: frozenset[str],
     parent_sys_path: list[str] | None = None,
 ) -> None:
-    global _WORKER_CAND_GEN
+    global _WORKER_CAND_GEN, _WORKER_TWO_PHASE
+    os.environ["OMP_NUM_THREADS"] = "1"
+    torch_mod = sys.modules.get("torch")
+    if torch_mod is not None:
+        with contextlib.suppress(Exception):
+            torch_mod.set_num_threads(1)
     if parent_sys_path:
         for p in reversed(parent_sys_path):
             if p and p not in sys.path:
                 sys.path.insert(0, p)
     if fork_key is not None and fork_key in _FORK_CAND_GENS:
         _WORKER_CAND_GEN = _FORK_CAND_GENS[fork_key]
-        return
-    _WORKER_CAND_GEN = ModeIsolatedCandidateGenerator(
-        root_dir=root_dir,
-        blocked_fundrefs=blocked_fundrefs,
-        records_dir=records_dir,
-        lookups_dir=lookups_dir,
-    )
+    else:
+        _WORKER_CAND_GEN = ModeIsolatedCandidateGenerator(
+            root_dir=root_dir,
+            blocked_fundrefs=blocked_fundrefs,
+            records_dir=records_dir,
+            lookups_dir=lookups_dir,
+        )
+    _WORKER_TWO_PHASE = _supports_two_phase(_WORKER_CAND_GEN)
 
 
 def _run_lex_worker(task: tuple[dict, int, str, int]) -> list[str]:
     san_rec, san_idx, mode, cap = task
+    assert _WORKER_CAND_GEN is not None
+    if _WORKER_TWO_PHASE:
+        return _WORKER_CAND_GEN.generate_lexical_and_heuristic_candidates(
+            san_rec,
+            san_idx,
+            mode,
+            cap=cap,
+            sanitized=(san_rec, san_idx),
+            phase="head",
+        )
+    return _WORKER_CAND_GEN.generate_lexical_and_heuristic_candidates(
+        san_rec,
+        san_idx,
+        mode,
+        cap=cap,
+        sanitized=(san_rec, san_idx),
+    )
+
+
+def _run_lex_tail_worker(
+    task: tuple[dict, int, str, int, frozenset[str], int, list[str]],
+) -> list[str]:
+    san_rec, san_idx, mode, cap, exclude_resolved_ids, needed_new, seed_ordered = task
     assert _WORKER_CAND_GEN is not None
     return _WORKER_CAND_GEN.generate_lexical_and_heuristic_candidates(
         san_rec,
@@ -101,6 +157,10 @@ def _run_lex_worker(task: tuple[dict, int, str, int]) -> list[str]:
         mode,
         cap=cap,
         sanitized=(san_rec, san_idx),
+        exclude_resolved_ids=exclude_resolved_ids,
+        needed_new=needed_new,
+        phase="tail",
+        seed_ordered=seed_ordered,
     )
 
 _TARGET_SECTION_RE = re.compile(r"\[TARGET\]\s*(.*?)(?=\s+\[(?:SIBLINGS|WORK|STATEMENT)\]|$)", re.S)
@@ -260,17 +320,25 @@ def _structured_row_to_record(row: dict, item_id: str) -> dict:
     }
 
 
+class _CanonicalNormItem(tuple):
+    """5-tuple `(id, query_text, record, focal_idx, mode)` whose `query_text` already matches `serialize_query`."""
+
+    __slots__ = ()
+
+
 def _normalize_item(item, idx: int, blocked_fundrefs: frozenset[str], text_field: str = "text", id_field: str = "id"):
     """Normalize a string, flat/structured query dict, or work dict into `(id, query_text, record, focal_idx, mode)` items."""
     if isinstance(item, str):
         raw_text = item.rstrip("\r\n")
-        q_text = raw_text if raw_text.startswith("[TARGET]") else format_query(raw_text)
-        f_name = _extract_target_name(raw_text) if raw_text.startswith("[TARGET]") else raw_text
+        is_preformatted = raw_text.startswith("[TARGET]")
+        q_text = raw_text if is_preformatted else format_query(raw_text)
+        f_name = _extract_target_name(raw_text) if is_preformatted else raw_text
         rec = {
             "record_id": str(idx),
             "assertions": [{"assertion_idx": 0, "funder_name": f_name}],
         }
-        return [(str(idx), q_text, rec, 0, "funder_string")]
+        tup = (str(idx), q_text, rec, 0, "funder_string")
+        return [_CanonicalNormItem(tup) if (not is_preformatted and q_text) else tup]
 
     if not isinstance(item, dict):
         raise TypeError(f"Unsupported input item type: {type(item).__name__}")
@@ -281,23 +349,27 @@ def _normalize_item(item, idx: int, blocked_fundrefs: frozenset[str], text_field
         for a_idx, assn in enumerate(item["assertions"]):
             mode = best_available_mode(item, focal_idx=a_idx)
             q_text = serialize_mode_query(item, a_idx, mode, blocked_fundrefs=blocked_fundrefs)
+            q_canon = bool(q_text)
             if not q_text:
                 fn = " ".join(str((assn or {}).get("funder_name") or "").split())
                 q_text = format_query(fn) if fn else ""
-            out.append((f"{rec_id}:{a_idx}", q_text, item, a_idx, mode))
+            tup = (f"{rec_id}:{a_idx}", q_text, item, a_idx, mode)
+            out.append(_CanonicalNormItem(tup) if q_canon else tup)
         return out
 
     item_id = str(item.get(id_field) if item.get(id_field) is not None else (item.get("record_id") or idx))
     raw_text = item.get(text_field)
     if raw_text is not None and not any(k in item for k in _STRUCTURED_QUERY_FIELDS):
         s_text = str(raw_text)
-        q_text = s_text if s_text.startswith("[TARGET]") else format_query(s_text)
-        f_name = _extract_target_name(s_text) if s_text.startswith("[TARGET]") else s_text
+        is_preformatted = s_text.startswith("[TARGET]")
+        q_text = s_text if is_preformatted else format_query(s_text)
+        f_name = _extract_target_name(s_text) if is_preformatted else s_text
         rec = {
             "record_id": item_id,
             "assertions": [{"assertion_idx": 0, "funder_name": f_name}],
         }
-        return [(item_id, q_text, rec, 0, "funder_string")]
+        tup = (item_id, q_text, rec, 0, "funder_string")
+        return [_CanonicalNormItem(tup) if (not is_preformatted and q_text) else tup]
 
     if any(k in item for k in _STRUCTURED_QUERY_FIELDS):
         name = item.get("name") if item.get("name") is not None else (item.get("funder_name") or "")
@@ -324,6 +396,55 @@ def _normalize_item(item, idx: int, blocked_fundrefs: frozenset[str], text_field
     raise ValueError(f"Unrecognized query row keys at index {idx}: {sorted(item.keys())}")
 
 
+def _cache_key(
+    it: tuple[str, str, dict, int, str],
+    blocked_fundrefs: frozenset[str] = frozenset(),
+) -> tuple:
+    _, q_text, rec, fidx, mode = it
+    if mode in ("work_metadata", "statement_and_assertions"):
+        wc = rec.get("work_context") or {}
+        arors = tuple(wc.get("affiliation_rors") or ())
+        # format_work_context truncates q_text at 8 countries and 3 affiliations, while candidates.py reads all.
+        extra_ccs = tuple(wc.get("affiliation_countries") or ())[8:]
+        extra_affils = tuple(str(s) for s in tuple(wc.get("affiliation_strings") or ())[3:])
+    else:
+        arors = ()
+        extra_ccs = ()
+        extra_affils = ()
+    if mode in ("assertion_set", "work_metadata", "statement_and_assertions"):
+        sib_ids = tuple(
+            (str(aid.get("type") or "").strip().lower(), str(aid.get("id")).strip())
+            for j, a in enumerate(rec.get("assertions") or ())
+            if j != fidx
+            for aid in ((a or {}).get("asserted_funder_ids") or ())
+            if isinstance(aid, dict)
+            and aid.get("id")
+            and str(aid.get("asserted_by") or "").strip().lower() in UPSTREAM_ID_ASSERTION_SOURCES
+            and not _is_blocked_fundref_aid(aid, blocked_fundrefs)
+        )
+    else:
+        sib_ids = ()
+    return (q_text, mode, arors, extra_ccs, extra_affils, sib_ids)
+
+
+class _SkipKeysView:
+    """Read-only membership view over a frozen LRU dict, its keys due for eviction, and in-flight keys."""
+
+    __slots__ = ("_lru", "_evicted", "_in_flight")
+
+    def __init__(self, lru, evicted, in_flight):
+        self._lru = lru
+        self._evicted = evicted
+        self._in_flight = in_flight
+
+    def __contains__(self, key) -> bool:
+        if self._in_flight and key in self._in_flight:
+            return True
+        if self._lru is not None and key in self._lru:
+            return not self._evicted or key not in self._evicted
+        return False
+
+
 def order_candidates(cands: list[str], query_text: str, seed: int) -> list[str]:
     """Return `cands` in a deterministic random order depending only on `seed` and `query_text`."""
     c = list(cands)
@@ -343,6 +464,45 @@ def _weights_sha256(model) -> str:
     for p in list(model.parameters())[-4:]:
         h.update(p.detach().float().cpu().numpy().tobytes())
     return h.hexdigest()
+
+
+def _load_retriever_config(model_name_or_path: str, model_spec: str, *, allow_hub: bool = False) -> dict:
+    for base in (model_spec, model_name_or_path):
+        if base and os.path.isdir(base):
+            cfg_path = os.path.join(base, "retriever_config.json")
+            if os.path.isfile(cfg_path):
+                with contextlib.suppress(OSError, json.JSONDecodeError):
+                    with open(cfg_path, encoding="utf-8") as f:
+                        data = json.load(f)
+                    if isinstance(data, dict):
+                        return data
+    if allow_hub and model_name_or_path and not os.path.exists(model_name_or_path):
+        with contextlib.suppress(Exception):
+            from huggingface_hub import hf_hub_download
+
+            cfg_path = hf_hub_download(model_name_or_path, "retriever_config.json")
+            with open(cfg_path, encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                return data
+    return {}
+
+
+def _atomic_torch_save(payload: dict, path: str) -> None:
+    import torch
+
+    parent = os.path.dirname(os.path.abspath(path))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    tmp = f"{path}.tmp.{os.getpid()}"
+    try:
+        torch.save(payload, tmp)
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+        raise
 
 
 class _DenseRetriever:
@@ -418,17 +578,26 @@ class _DenseRetriever:
                 if list(saved.get("ror_ids") or ()) == self.ids:
                     vectors = saved["vectors"]
                     if vectors_path:
-                        os.makedirs(os.path.dirname(os.path.abspath(vectors_path)), exist_ok=True)
-                        torch.save({"key": key, "ror_ids": self.ids, "vectors": vectors.cpu()}, vectors_path)
+                        _atomic_torch_save({"key": key, "ror_ids": self.ids, "vectors": vectors.cpu()}, vectors_path)
             except Exception:
                 vectors = None
 
         if vectors is None:
-            passage_texts = [card_texts[rid] for rid in self.ids]
+            ret_cfg = _load_retriever_config(model_name_or_path, model_spec, allow_hub=True)
+            max_other = ret_cfg.get("card_max_other_names", ret_cfg.get("max_other_names"))
+            rel_cap = ret_cfg.get("card_relation_cap", ret_cfg.get("relation_cap"))
+            if (max_other is not None and int(max_other) != 8) or (rel_cap is not None and int(rel_cap) != 5):
+                eff_rel = int(rel_cap) if rel_cap is not None else 5
+                eff_other = int(max_other) if max_other is not None else 8
+                passage_texts = [
+                    format_compact_ror_card(r, relation_cap=eff_rel, max_other_names=eff_other)
+                    for r in records
+                ]
+            else:
+                passage_texts = [card_texts[rid] for rid in self.ids]
             vectors = self._encode(passage_texts, "passage", record_length)
             if vectors_path:
-                os.makedirs(os.path.dirname(os.path.abspath(vectors_path)), exist_ok=True)
-                torch.save({"key": key, "ror_ids": self.ids, "vectors": vectors.cpu()}, vectors_path)
+                _atomic_torch_save({"key": key, "ror_ids": self.ids, "vectors": vectors.cpu()}, vectors_path)
 
         target_dtype = torch.float16 if self.device.type == "cuda" else torch.float32
         self.vectors = vectors.to(device=self.device, dtype=target_dtype)
@@ -518,6 +687,7 @@ class FunderMatcher:
         self._workers = workers
         self._lex_pool = None
         self._fork_gen_key = None
+        self._gc_frozen = False
 
         self.blocked_fundrefs = load_all_blocked_fundref_ids(
             root_dir=root,
@@ -533,26 +703,28 @@ class FunderMatcher:
         self.card_texts = _build_card_texts(self.cand_gen.gen.records, self.blocked_fundrefs)
 
         # Create the lexical multiprocessing pool BEFORE initializing CUDA models so Linux can fork COW.
-        if workers > 1:
-            use_fork = _can_use_fork()
-            ctx = mp.get_context("fork" if use_fork else "spawn")
-            if use_fork:
-                self._fork_gen_key = uuid.uuid4().hex
-                _FORK_CAND_GENS[self._fork_gen_key] = self.cand_gen
-            self._lex_pool = ctx.Pool(
-                processes=workers,
-                initializer=_init_lex_worker,
-                initargs=(
-                    self._fork_gen_key,
-                    root,
-                    self.records_dir,
-                    lookups_dir,
-                    self.blocked_fundrefs,
-                    None if use_fork else list(sys.path),
-                ),
-            )
-
         try:
+            if workers > 1:
+                use_fork = _can_use_fork()
+                ctx = mp.get_context("fork" if use_fork else "spawn")
+                if use_fork:
+                    self._fork_gen_key = uuid.uuid4().hex
+                    _FORK_CAND_GENS[self._fork_gen_key] = self.cand_gen
+                    gc.freeze()
+                    self._gc_frozen = True
+                self._lex_pool = ctx.Pool(
+                    processes=workers,
+                    initializer=_init_lex_worker,
+                    initargs=(
+                        self._fork_gen_key,
+                        root,
+                        self.records_dir,
+                        lookups_dir,
+                        self.blocked_fundrefs,
+                        None if use_fork else list(sys.path),
+                    ),
+                )
+
             self.retriever = (
                 _DenseRetriever(
                     retriever,
@@ -594,6 +766,10 @@ class FunderMatcher:
         if fork_key is not None:
             self._fork_gen_key = None
             _FORK_CAND_GENS.pop(fork_key, None)
+        if getattr(self, "_gc_frozen", False):
+            self._gc_frozen = False
+            with contextlib.suppress(Exception):
+                gc.unfreeze()
 
     def __enter__(self):
         return self
@@ -605,37 +781,35 @@ class FunderMatcher:
         with contextlib.suppress(Exception):
             self.close()
 
-    def _build_candidate_plan(self, norm_items: list[tuple[str, str, dict, int, str]]) -> dict:
+    def _build_candidate_plan(
+        self,
+        norm_items: list[tuple[str, str, dict, int, str]],
+        skip_keys=None,
+    ) -> dict:
         from funder_set_point.data_loader import sanitize_record_for_mode
 
         q_texts = [it[1] for it in norm_items]
-        uniq_q, q_at = unique(q_texts)
-
-        def _cache_key(it):
-            _, q_text, rec, fidx, mode = it
-            arors = tuple((rec.get("work_context") or {}).get("affiliation_rors") or ())
-            sib_ids = tuple(
-                str(aid.get("id"))
-                for j, a in enumerate(rec.get("assertions") or ())
-                if j != fidx
-                for aid in (a.get("asserted_funder_ids") or ())
-                if isinstance(aid, dict) and aid.get("id")
-            )
-            return (q_text, mode, arors, sib_ids)
-
-        keys = [_cache_key(it) for it in norm_items]
+        keys = [_cache_key(it, self.blocked_fundrefs) for it in norm_items]
         uniq_keys, key_at = unique(keys)
-        first_idx = {}
+        first_idx: dict[tuple, int] = {}
         for pos, k in enumerate(keys):
             first_idx.setdefault(k, pos)
 
-        sanitized_items: list[tuple[int, dict, int, str, str, int] | None] = []
+        uniq_q: list[str] = []
+        q_to_idx: dict[str, int] = {}
+        skipped_ukeys: list[int] = []
+        sanitized_items: list[tuple[int, dict, int, str, str, int, bool] | None] = []
         tasks: list[tuple[dict, int, str, int]] = []
         task_of_ukey: dict[int, int] = {}
         for u_idx, k in enumerate(uniq_keys):
             pos = first_idx[k]
-            _, q_text, rec, fidx, mode = norm_items[pos]
+            it = norm_items[pos]
+            _, q_text, rec, fidx, mode = it
             if not q_text:
+                sanitized_items.append(None)
+                continue
+            if skip_keys is not None and k in skip_keys:
+                skipped_ukeys.append(u_idx)
                 sanitized_items.append(None)
                 continue
             san_rec, san_idx = sanitize_record_for_mode(rec, fidx, mode, self.blocked_fundrefs)
@@ -644,14 +818,22 @@ class FunderMatcher:
                 "work_context": san_rec.get("work_context"),
                 "funding_statement": san_rec.get("funding_statement"),
             }
-            sanitized_items.append((pos, compact_rec, san_idx, mode, q_text, q_at[pos]))
+            qi = q_to_idx.get(q_text)
+            if qi is None:
+                qi = len(uniq_q)
+                q_to_idx[q_text] = qi
+                uniq_q.append(q_text)
+            q_canon = isinstance(it, _CanonicalNormItem)
+            sanitized_items.append((pos, compact_rec, san_idx, mode, q_text, qi, q_canon))
             task_of_ukey[u_idx] = len(tasks)
             tasks.append((compact_rec, san_idx, mode, self.cap))
 
         return {
             "q_texts": q_texts,
             "uniq_q": uniq_q,
+            "uniq_keys": uniq_keys,
             "key_at": key_at,
+            "skipped_ukeys": skipped_ukeys,
             "sanitized_items": sanitized_items,
             "tasks": tasks,
             "task_of_ukey": task_of_ukey,
@@ -678,37 +860,123 @@ class FunderMatcher:
                 if abort_event.wait(0.05):
                     return []
             return async_res.get()
+        two_phase = _supports_two_phase(self.cand_gen)
         out: list[list[str]] = []
         for san_rec, san_idx, mode, cap in tasks:
             if abort_event is not None and abort_event.is_set():
                 return []
-            out.append(
-                self.cand_gen.generate_lexical_and_heuristic_candidates(
-                    san_rec,
-                    san_idx,
-                    mode,
-                    cap=cap,
-                    sanitized=(san_rec, san_idx),
+            if two_phase:
+                out.append(
+                    self.cand_gen.generate_lexical_and_heuristic_candidates(
+                        san_rec,
+                        san_idx,
+                        mode,
+                        cap=cap,
+                        sanitized=(san_rec, san_idx),
+                        phase="head",
+                    )
                 )
-            )
+            else:
+                out.append(
+                    self.cand_gen.generate_lexical_and_heuristic_candidates(
+                        san_rec,
+                        san_idx,
+                        mode,
+                        cap=cap,
+                        sanitized=(san_rec, san_idx),
+                    )
+                )
         return out
 
-    def _finish_candidate_plan(
+    def _finish_candidate_plan_unique(
         self,
         plan: dict,
         lex_by_task: list[list[str]] | None = None,
         dense_hits: list[list[str]] | None = None,
-    ) -> tuple[list[str], list[list[str]]]:
+    ) -> list[list[str]]:
         uniq_q = plan["uniq_q"]
         if dense_hits is None:
-            dense_hits = self.retriever.search(uniq_q, self.dense_k) if self.retriever else [[] for _ in uniq_q]
+            dense_hits = (
+                self.retriever.search(uniq_q, self.dense_k)
+                if self.retriever and uniq_q
+                else [[] for _ in uniq_q]
+            )
         task_of_ukey = plan["task_of_ukey"]
+        sanitized_items = plan["sanitized_items"]
+
+        if lex_by_task is not None and _supports_two_phase(self.cand_gen):
+            dense_limit = min(max(0, self.dense_k), max(0, self.cap))
+            active_ids = getattr(self.cand_gen, "active_ids", None)
+            withdrawn = getattr(self.cand_gen, "withdrawn", None) or {}
+            deficit_indices: list[int] = []
+            deficit_tasks: list[tuple[dict, int, str, int, frozenset[str], int, list[str]]] = []
+            for u_idx, item in enumerate(sanitized_items):
+                if item is None:
+                    continue
+                _, compact_rec, san_idx, mode, _, qi, _ = item
+                t_idx = task_of_ukey[u_idx]
+                head_ids = lex_by_task[t_idx]
+                if len(head_ids) >= self.cap:
+                    continue
+                has_tail_source = (
+                    bool(compact_rec.get("funding_statement"))
+                    or bool((compact_rec.get("work_context") or {}).get("venue"))
+                    or (mode != "funder_string" and bool(compact_rec["assertions"][san_idx].get("funding_scheme")))
+                )
+                if not has_tail_source:
+                    continue
+                dense_seen: set[str] = set()
+                if dense_limit > 0:
+                    for rid in dense_hits[qi] or ():
+                        if len(dense_seen) >= dense_limit:
+                            break
+                        rr = resolve_ror(rid, active_ids, withdrawn) if active_ids is not None else rid
+                        if rr and rr not in dense_seen:
+                            dense_seen.add(rr)
+                novel_in_head = sum(1 for r in head_ids if r not in dense_seen)
+                if len(dense_seen) + novel_in_head < self.cap:
+                    deficit_indices.append(t_idx)
+                    deficit_tasks.append((
+                        compact_rec,
+                        san_idx,
+                        mode,
+                        self.cap,
+                        frozenset(dense_seen),
+                        self.cap - len(dense_seen),
+                        head_ids,
+                    ))
+            if deficit_tasks:
+                if self._lex_pool is not None and len(deficit_tasks) >= 2:
+                    tail_results = self._lex_pool.map(
+                        _run_lex_tail_worker,
+                        deficit_tasks,
+                        chunksize=self._lex_chunksize(len(deficit_tasks)),
+                    )
+                else:
+                    tail_results = [
+                        self.cand_gen.generate_lexical_and_heuristic_candidates(
+                            san_rec,
+                            san_idx,
+                            mode,
+                            cap=cap,
+                            sanitized=(san_rec, san_idx),
+                            exclude_resolved_ids=exclude_ids,
+                            needed_new=needed_new,
+                            phase="tail",
+                            seed_ordered=seed_ordered,
+                        )
+                        for san_rec, san_idx, mode, cap, exclude_ids, needed_new, seed_ordered in deficit_tasks
+                    ]
+                lex_by_task = list(lex_by_task)
+                for t_idx, full_ids in zip(deficit_indices, tail_results):
+                    lex_by_task[t_idx] = full_ids
+
         cands_uniq: list[list[str]] = []
-        for u_idx, item in enumerate(plan["sanitized_items"]):
+        for u_idx, item in enumerate(sanitized_items):
             if item is None:
                 cands_uniq.append([])
                 continue
-            _, compact_rec, san_idx, mode, _, qi = item
+            _, compact_rec, san_idx, mode, q_text, qi, q_canon = item
             d_ids = dense_hits[qi]
             lex_ids = lex_by_task[task_of_ukey[u_idx]] if lex_by_task is not None else None
             merged, _ = self.cand_gen.merge_and_shuffle_candidates(
@@ -720,25 +988,74 @@ class FunderMatcher:
                 cap=self.cap,
                 seed=self.seed,
                 shuffle=True,
+                query_text=q_text if q_canon else None,
                 sanitized=(compact_rec, san_idx),
                 lex_ror_ids=lex_ids,
             )
             cands_uniq.append(merged)
+        return cands_uniq
+
+    def _finish_candidate_plan(
+        self,
+        plan: dict,
+        lex_by_task: list[list[str]] | None = None,
+        dense_hits: list[list[str]] | None = None,
+    ) -> tuple[list[str], list[list[str]]]:
+        cands_uniq = self._finish_candidate_plan_unique(plan, lex_by_task=lex_by_task, dense_hits=dense_hits)
         return plan["q_texts"], [cands_uniq[i] for i in plan["key_at"]]
 
-    def _candidates_from_normalized(self, norm_items: list[tuple[str, str, dict, int, str]]) -> tuple[list[str], list[list[str]]]:
-        if not norm_items:
-            return [], []
-        plan = self._build_candidate_plan(norm_items)
+    def _run_plan_to_unique_candidates(self, plan: dict) -> list[list[str]]:
         tasks = plan["tasks"]
         lex_async = (
             self._lex_pool.map_async(_run_lex_worker, tasks, chunksize=self._lex_chunksize(len(tasks)))
             if self._lex_pool is not None and tasks
             else None
         )
-        dense_hits = self.retriever.search(plan["uniq_q"], self.dense_k) if self.retriever else [[] for _ in plan["uniq_q"]]
+        uniq_q = plan["uniq_q"]
+        dense_hits = (
+            self.retriever.search(uniq_q, self.dense_k)
+            if self.retriever and uniq_q
+            else [[] for _ in uniq_q]
+        )
         lex_by_task = lex_async.get() if lex_async is not None else None
-        return self._finish_candidate_plan(plan, lex_by_task=lex_by_task, dense_hits=dense_hits)
+        return self._finish_candidate_plan_unique(plan, lex_by_task=lex_by_task, dense_hits=dense_hits)
+
+    def _candidates_from_normalized(self, norm_items: list[tuple[str, str, dict, int, str]]) -> tuple[list[str], list[list[str]]]:
+        if not norm_items:
+            return [], []
+        plan = self._build_candidate_plan(norm_items)
+        cands_uniq = self._run_plan_to_unique_candidates(plan)
+        return plan["q_texts"], [cands_uniq[i] for i in plan["key_at"]]
+
+    def _score_unique_candidates(
+        self,
+        plan: dict,
+        cands_uniq: list[list[str]],
+        batch_size: int,
+        batch_tokens: int,
+        *,
+        prefilled: dict[int, list[tuple[str, float]]] | None = None,
+        active_ukeys: list[int] | None = None,
+    ) -> list[list[tuple[str, float]]]:
+        pred_by_ukey: list[list[tuple[str, float]]] = [[] for _ in plan["uniq_keys"]]
+        if prefilled:
+            for u_idx, val in prefilled.items():
+                pred_by_ukey[u_idx] = val
+        sanitized_items = plan["sanitized_items"]
+        if active_ukeys is None:
+            active_ukeys = [u_idx for u_idx, item in enumerate(sanitized_items) if item is not None]
+        if active_ukeys:
+            active_pairs = [(sanitized_items[u_idx][4], tuple(cands_uniq[u_idx])) for u_idx in active_ukeys]
+            uniq_pairs, pair_at = unique(active_pairs)
+            raw_preds = self.set_model.predict(
+                [(q, list(c)) for q, c in uniq_pairs],
+                batch_size,
+                batch_tokens,
+            )
+            rounded = [[(rid, round(float(p), 4)) for rid, p in row] for row in raw_preds]
+            for pos_a, u_idx in enumerate(active_ukeys):
+                pred_by_ukey[u_idx] = rounded[pair_at[pos_a]]
+        return pred_by_ukey
 
     def candidates(self, inputs) -> list[list[str]]:
         """Generate up to `cap` merged and deterministically shuffled candidate ROR IDs for each input."""
@@ -757,12 +1074,10 @@ class FunderMatcher:
             norm_items.extend(_normalize_item(item, idx, self.blocked_fundrefs))
         if not norm_items:
             return []
-        q_texts, cands_list = self._candidates_from_normalized(norm_items)
-        pair_keys = [(q, tuple(c)) for q, c in zip(q_texts, cands_list)]
-        uniq_pairs, at = unique(pair_keys)
-        preds = self.set_model.predict([(q, list(c)) for q, c in uniq_pairs], batch_size, batch_tokens)
-        rounded = [[(rid, round(float(p), 4)) for rid, p in row] for row in preds]
-        return [rounded[i] for i in at]
+        plan = self._build_candidate_plan(norm_items)
+        cands_uniq = self._run_plan_to_unique_candidates(plan)
+        pred_by_ukey = self._score_unique_candidates(plan, cands_uniq, batch_size, batch_tokens)
+        return [pred_by_ukey[i] for i in plan["key_at"]]
 
 
 Matcher = FunderMatcher
@@ -810,24 +1125,99 @@ def answer_row(key: str, pairs: list[tuple[str, float]]) -> dict:
     }
 
 
-def _load_records_for_answer(records_dir: str, blocked_fundrefs: frozenset[str]) -> dict[str, str]:
+def _load_raw_records(records_dir: str) -> list[dict]:
     rec_path = os.path.join(records_dir, "records.jsonl.gz")
-    cards = {}
+    rows: list[dict] = []
     with gzip.open(rec_path, "rt", encoding="utf-8") as f:
         for line in f:
             s = line.strip()
             if s:
-                r = json.loads(s)
-                cards[r["ror_id"]] = format_compact_ror_card(r, blocked_fundrefs=blocked_fundrefs)
-    return cards
+                rows.append(json.loads(s))
+    return rows
+
+
+def _load_records_for_answer(records_dir: str, blocked_fundrefs: frozenset[str]) -> dict[str, str]:
+    return _build_card_texts(_load_raw_records(records_dir), blocked_fundrefs)
+
+
+def _run_dedup(chunk_keys, compute_fn, lru: OrderedDict, limit: int):
+    u, at = unique(chunk_keys)
+    if limit <= 0:
+        computed = compute_fn(u) if u else []
+        return [computed[i] for i in at]
+    cached = {}
+    missing = []
+    for k in u:
+        if k in lru:
+            lru.move_to_end(k)
+            cached[k] = lru[k]
+        else:
+            missing.append(k)
+    if missing:
+        computed = compute_fn(missing)
+        for k, v in zip(missing, computed, strict=True):
+            lru[k] = v
+            lru.move_to_end(k)
+            cached[k] = v
+        while len(lru) > limit:
+            lru.popitem(last=False)
+    return [cached[u[i]] for i in at]
+
+
+def _write_chunk_sync(f, out_rows: list[dict]) -> float:
+    f.write("".join(_dumps_line(r) for r in out_rows))
+    f.flush()
+    with contextlib.suppress(OSError):
+        os.fsync(f.fileno())
+    return time.perf_counter()
+
+
+class _AsyncChunkWriter:
+    """Overlap JSONL serialization, flush, and fsync on a dedicated single-worker thread."""
+
+    def __init__(self, f, done: int):
+        self._f = f
+        self.done = done
+        self._exec = ThreadPoolExecutor(max_workers=1)
+        self._pending: tuple | None = None
+
+    def _await_pending(self) -> None:
+        if self._pending is None:
+            return
+        fut, n_rows, t0 = self._pending
+        self._pending = None
+        t_done = fut.result()
+        self.done += n_rows
+        dt = max(t_done - t0, 1e-6)
+        print(
+            f"{self.done} rows done: {n_rows} in {dt:.1f} s, {n_rows / dt:.0f} each second",
+            file=sys.stderr,
+            flush=True,
+        )
+
+    def submit(self, out_rows: list[dict], n_rows: int, t0: float) -> None:
+        self._await_pending()
+        self._pending = (self._exec.submit(_write_chunk_sync, self._f, out_rows), n_rows, t0)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, *_exc) -> None:
+        if exc_type is None:
+            try:
+                self._await_pending()
+            finally:
+                self._exec.shutdown(wait=True)
+        else:
+            self._exec.shutdown(wait=True, cancel_futures=True)
 
 
 def build_parser() -> argparse.ArgumentParser:
     root = default_root_dir()
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    ap.add_argument("mode", choices=["candidates", "answer", "run"])
-    ap.add_argument("--input", required=True, help=".txt or .jsonl(.gz) input queries or candidate rows")
-    ap.add_argument("--out", required=True, help="Output .jsonl or .jsonl.gz path")
+    ap.add_argument("mode", choices=["candidates", "answer", "run", "retriever"])
+    ap.add_argument("--input", default=None, help=".txt or .jsonl(.gz) input queries or candidate rows")
+    ap.add_argument("--out", default=None, help="Output .jsonl or .jsonl.gz path")
     ap.add_argument(
         "--records",
         default=os.path.join(root, "data", "ror_records"),
@@ -837,6 +1227,12 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--retriever", default=DEFAULT_RETRIEVER_REPO, help="Retriever folder or Hub repository")
     ap.add_argument("--set-model", default=DEFAULT_SET_MODEL_REPO, help="Set model folder or Hub repository")
     ap.add_argument("--record-vectors", default=None, help="File caching retriever record vectors between runs")
+    ap.add_argument(
+        "--dedup-cache",
+        type=int,
+        default=200000,
+        help="Bounded LRU cache of distinct queries across chunks (0 disables)",
+    )
     ap.add_argument("--text-field", default="text")
     ap.add_argument("--id-field", default="id")
     ap.add_argument("--dense-k", type=int, default=32)
@@ -853,124 +1249,252 @@ def build_parser() -> argparse.ArgumentParser:
     return ap
 
 
-def main(argv: list[str] | None = None) -> None:
+def main(argv: list[str] | None = None) -> int:
     ap = build_parser()
     a = ap.parse_args(argv)
-    if os.path.exists(a.out) and not a.resume:
-        raise SystemExit(f"{a.out} exists (--resume continues it)")
-    if a.resume and a.out.endswith(".gz"):
-        ap.error("--resume needs an --out that is not gzip")
     if a.chunk_size < 1:
         ap.error("--chunk-size must be at least 1")
     if a.workers < 1:
         ap.error("--workers must be at least 1")
+    if a.dedup_cache < 0:
+        ap.error("--dedup-cache must be at least 0")
+
+    if a.mode == "retriever":
+        if not a.retriever:
+            ap.error("retriever mode needs --retriever")
+        if not a.record_vectors:
+            ap.error("retriever mode needs --record-vectors")
+        t0 = time.perf_counter()
+        root = default_root_dir()
+        blocked = load_all_blocked_fundref_ids(root_dir=root, records_dir=a.records, lookups_dir=a.lookups)
+        records = _load_raw_records(a.records)
+        card_texts = _build_card_texts(records, blocked)
+        ret = _DenseRetriever(
+            a.retriever,
+            records,
+            a.records,
+            card_texts,
+            device=a.device,
+            batch_size=a.retriever_batch_size,
+            vectors_path=a.record_vectors,
+        )
+        vecs = getattr(ret, "vectors", None)
+        shape = tuple(vecs.shape) if vecs is not None and hasattr(vecs, "shape") else (len(records),)
+        print(
+            f"retriever vectors ready: shape={shape} path={a.record_vectors} ({time.perf_counter() - t0:.1f} s)",
+            file=sys.stderr,
+            flush=True,
+        )
+        return 0
+
+    if not a.input:
+        ap.error(f"{a.mode} needs --input")
+    if not a.out:
+        ap.error(f"{a.mode} needs --out")
+    if os.path.exists(a.out) and not a.resume:
+        raise SystemExit(f"{a.out} exists (--resume continues it)")
+    if a.resume and a.out.endswith(".gz"):
+        ap.error("--resume needs an --out that is not gzip")
     if a.mode != "answer" and not a.retriever:
         ap.error("candidates and run need --retriever")
     if a.mode != "candidates" and not a.set_model:
         ap.error("answer and run need --set-model")
 
     done = _complete_rows(a.out) if a.resume else 0
+    lru: OrderedDict = OrderedDict()
+
+    if a.mode == "answer":
+        raw_gen = _iter_jsonl_rows(a.input)
+        rows = itertools.islice(raw_gen, done, None)
+        if a.resume and done > 0:
+            first = next(rows, None)
+            if first is None:
+                raw_gen.close()
+                print("0 rows to do (already complete)", file=sys.stderr, flush=True)
+                return 0
+            rows = itertools.chain([first], rows)
+
+        out_dir = os.path.dirname(os.path.abspath(a.out))
+        if out_dir:
+            os.makedirs(out_dir, exist_ok=True)
+
+        with contextlib.closing(raw_gen):
+            root = default_root_dir()
+            blocked = load_all_blocked_fundref_ids(root_dir=root, records_dir=a.records, lookups_dir=a.lookups)
+            card_texts = _load_records_for_answer(a.records, blocked)
+            matcher = SetMatcher.from_pretrained(a.set_model, card_texts, device=a.device, compile=not a.no_compile)
+            with _open_text(a.out, "a" if a.resume else "w") as f, _AsyncChunkWriter(f, done) as writer:
+                for part in _chunks(rows, a.chunk_size, done):
+                    t0 = time.perf_counter()
+                    keys = [str(r["id"]) for r in part]
+                    pairs = [
+                        ((r.get("query") if r.get("query") is not None else r["text"]), tuple(r["candidates"]))
+                        for r in part
+                    ]
+                    pred = _run_dedup(
+                        pairs,
+                        lambda ks: matcher.predict([(q, list(c)) for q, c in ks], a.batch_size, a.batch_tokens),
+                        lru,
+                        a.dedup_cache,
+                    )
+                    out_rows = [answer_row(k, p) for k, p in zip(keys, pred)]
+                    writer.submit(out_rows, len(part), t0)
+        return 0
+
+    peeked_gen = None
+    rows = None
+    if a.resume and done > 0:
+        root = default_root_dir()
+        blocked = load_all_blocked_fundref_ids(root_dir=root, records_dir=a.records, lookups_dir=a.lookups)
+        peeked_gen = _iter_input_items(a.input, a.text_field, a.id_field, blocked, skip=done)
+        first = next(peeked_gen, None)
+        if first is None:
+            peeked_gen.close()
+            print("0 rows to do (already complete)", file=sys.stderr, flush=True)
+            return 0
+        rows = itertools.chain([first], peeked_gen)
 
     out_dir = os.path.dirname(os.path.abspath(a.out))
     if out_dir:
         os.makedirs(out_dir, exist_ok=True)
 
-    def _write_chunk(f, out_rows, n_rows: int, t0: float) -> int:
-        f.write("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in out_rows))
-        f.flush()
-        with contextlib.suppress(OSError):
-            os.fsync(f.fileno())
-        dt = time.perf_counter() - t0
-        print(
-            f"{done + n_rows} rows done: {n_rows} in {dt:.1f} s, {n_rows / max(dt, 1e-6):.0f} each second",
-            file=sys.stderr,
-            flush=True,
-        )
-        return done + n_rows
-
-    if a.mode == "answer":
-        root = default_root_dir()
-        blocked = load_all_blocked_fundref_ids(root_dir=root, records_dir=a.records, lookups_dir=a.lookups)
-        card_texts = _load_records_for_answer(a.records, blocked)
-        matcher = SetMatcher.from_pretrained(a.set_model, card_texts, device=a.device, compile=not a.no_compile)
-        rows = itertools.islice(_iter_jsonl_rows(a.input), done, None)
-        with _open_text(a.out, "a" if a.resume else "w") as f:
-            for part in _chunks(rows, a.chunk_size, done):
-                t0 = time.perf_counter()
-                keys = [str(r["id"]) for r in part]
-                pairs = [((r.get("query") if r.get("query") is not None else r["text"]), tuple(r["candidates"])) for r in part]
-                u, at = unique(pairs)
-                pred = matcher.predict([(q, list(c)) for q, c in u], a.batch_size, a.batch_tokens)
-                out_rows = [answer_row(k, pred[i]) for k, i in zip(keys, at)]
-                done = _write_chunk(f, out_rows, len(part), t0)
-        return
-
-    with FunderMatcher(
-        records_dir=a.records,
-        retriever=a.retriever,
-        set_model=a.set_model if a.mode == "run" else None,
-        lookups_dir=a.lookups,
-        record_vectors=a.record_vectors,
-        device=a.device,
-        dense_k=a.dense_k,
-        cap=a.cap,
-        seed=a.seed,
-        retriever_batch_size=a.retriever_batch_size,
-        workers=a.workers,
-        compile=not a.no_compile,
-    ) as matcher:
-        rows = _iter_input_items(a.input, a.text_field, a.id_field, matcher.blocked_fundrefs, skip=done)
+    with (
+        contextlib.closing(peeked_gen) if peeked_gen is not None else contextlib.nullcontext(),
+        FunderMatcher(
+            records_dir=a.records,
+            retriever=a.retriever,
+            set_model=a.set_model if a.mode == "run" else None,
+            lookups_dir=a.lookups,
+            record_vectors=a.record_vectors,
+            device=a.device,
+            dense_k=a.dense_k,
+            cap=a.cap,
+            seed=a.seed,
+            retriever_batch_size=a.retriever_batch_size,
+            workers=a.workers,
+            compile=not a.no_compile,
+        ) as matcher,
+    ):
+        if rows is None:
+            rows = _iter_input_items(a.input, a.text_field, a.id_field, matcher.blocked_fundrefs, skip=done)
         chunk_iter = _chunks(rows, a.chunk_size, done)
-        with _open_text(a.out, "a" if a.resume else "w") as f:
+        with _open_text(a.out, "a" if a.resume else "w") as f, _AsyncChunkWriter(f, done) as writer:
             if a.mode == "candidates":
                 for part in chunk_iter:
                     t0 = time.perf_counter()
-                    q_texts, cands_list = matcher._candidates_from_normalized(part)
-                    out_rows = [
-                        {"id": it[0], "query": q, "candidates": c}
-                        for it, q, c in zip(part, q_texts, cands_list)
-                    ]
-                    done = _write_chunk(f, out_rows, len(part), t0)
-                return
+                    if a.dedup_cache > 0:
+                        chunk_keys = [_cache_key(it, matcher.blocked_fundrefs) for it in part]
+                        u, at = unique(chunk_keys)
+                        first_pos: dict[tuple, int] = {}
+                        for pos, k in enumerate(chunk_keys):
+                            first_pos.setdefault(k, pos)
+                        cached: dict[tuple, tuple[str, list[str]]] = {}
+                        missing_keys: list[tuple] = []
+                        missing_items: list[tuple] = []
+                        for k in u:
+                            if not k[0]:
+                                cached[k] = ("", [])
+                            elif k in lru:
+                                lru.move_to_end(k)
+                                cached[k] = lru[k]
+                            else:
+                                missing_keys.append(k)
+                                missing_items.append(part[first_pos[k]])
+                        if missing_items:
+                            m_qs, m_cands = matcher._candidates_from_normalized(missing_items)
+                            for k, q, c in zip(missing_keys, m_qs, m_cands):
+                                val = (q, c)
+                                lru[k] = val
+                                lru.move_to_end(k)
+                                cached[k] = val
+                            while len(lru) > a.dedup_cache:
+                                lru.popitem(last=False)
+                        out_rows = [
+                            {"id": it[0], "query": cached[u[i]][0], "candidates": cached[u[i]][1]}
+                            for it, i in zip(part, at)
+                        ]
+                    else:
+                        q_texts, cands_list = matcher._candidates_from_normalized(part)
+                        out_rows = [
+                            {"id": it[0], "query": q, "candidates": c}
+                            for it, q, c in zip(part, q_texts, cands_list)
+                        ]
+                    writer.submit(out_rows, len(part), t0)
+                return 0
 
             abort_event = threading.Event()
 
-            def _fetch_and_prepare():
+            def _fetch_and_prepare(skip_view):
                 if abort_event.is_set():
                     return None
                 next_part = next(chunk_iter, None)
                 if next_part is None or abort_event.is_set():
                     return None
-                plan = matcher._build_candidate_plan(next_part)
+                next_plan = matcher._build_candidate_plan(next_part, skip_keys=skip_view)
                 if abort_event.is_set():
                     return None
-                lex_by_task = matcher._solve_lex_tasks(plan, abort_event=abort_event)
+                next_lex = matcher._solve_lex_tasks(next_plan, abort_event=abort_event)
                 if abort_event.is_set():
                     return None
-                return next_part, plan, lex_by_task
+                return next_part, next_plan, next_lex
 
             part = next(chunk_iter, None)
             if part is None:
-                return
+                return 0
             t0 = time.perf_counter()
-            q_texts, cands_list = matcher._candidates_from_normalized(part)
+            plan = matcher._build_candidate_plan(part)
+            cands_uniq = matcher._run_plan_to_unique_candidates(plan)
+            chunk_hits: dict[int, list[tuple[str, float]]] = {}
             bg_exec = ThreadPoolExecutor(max_workers=1)
             try:
                 while True:
-                    # Only CPU chunk prep and lexical generation run on bg_exec while GPU scores `part`.
-                    next_future = bg_exec.submit(_fetch_and_prepare)
-                    pair_keys = [(q, tuple(c)) for q, c in zip(q_texts, cands_list)]
-                    u, at = unique(pair_keys)
-                    pred = matcher.set_model.predict([(q, list(c)) for q, c in u], a.batch_size, a.batch_tokens)
-                    out_rows = [answer_row(it[0], pred[i]) for it, i in zip(part, at)]
-                    done = _write_chunk(f, out_rows, len(part), t0)
+                    active_ukeys = [u_idx for u_idx, item in enumerate(plan["sanitized_items"]) if item is not None]
+                    if a.dedup_cache > 0:
+                        missing_keys = [plan["uniq_keys"][u_idx] for u_idx in active_ukeys]
+                        limit = a.dedup_cache
+                        m = len(missing_keys)
+                        if m >= limit:
+                            skip_view = _SkipKeysView(None, None, frozenset(missing_keys[-limit:]))
+                        else:
+                            n_evict = max(0, len(lru) + m - limit)
+                            evicted = frozenset(itertools.islice(lru, n_evict)) if n_evict > 0 else None
+                            skip_view = _SkipKeysView(lru, evicted, frozenset(missing_keys) if missing_keys else None)
+                    else:
+                        skip_view = None
+
+                    # lru is frozen until next_future.result() completes, so bg_exec reads skip_view lock-free.
+                    next_future = bg_exec.submit(_fetch_and_prepare, skip_view)
+                    pred_by_ukey = matcher._score_unique_candidates(
+                        plan,
+                        cands_uniq,
+                        a.batch_size,
+                        a.batch_tokens,
+                        prefilled=chunk_hits,
+                        active_ukeys=active_ukeys,
+                    )
+                    out_rows = [answer_row(it[0], pred_by_ukey[i]) for it, i in zip(part, plan["key_at"])]
+                    writer.submit(out_rows, len(part), t0)
 
                     prepared = next_future.result()
+                    if a.dedup_cache > 0 and active_ukeys:
+                        for u_idx in active_ukeys:
+                            k = plan["uniq_keys"][u_idx]
+                            lru[k] = pred_by_ukey[u_idx]
+                            lru.move_to_end(k)
+                        while len(lru) > a.dedup_cache:
+                            lru.popitem(last=False)
+
                     if prepared is None:
                         break
                     t0 = time.perf_counter()
                     part, plan, lex_by_task = prepared
-                    q_texts, cands_list = matcher._finish_candidate_plan(plan, lex_by_task=lex_by_task)
+                    chunk_hits = {}
+                    if a.dedup_cache > 0 and plan["skipped_ukeys"]:
+                        for u_idx in plan["skipped_ukeys"]:
+                            k = plan["uniq_keys"][u_idx]
+                            lru.move_to_end(k)
+                            chunk_hits[u_idx] = lru[k]
+                    cands_uniq = matcher._finish_candidate_plan_unique(plan, lex_by_task=lex_by_task)
             except BaseException:
                 abort_event.set()
                 bg_exec.shutdown(wait=True, cancel_futures=True)
@@ -978,7 +1502,8 @@ def main(argv: list[str] | None = None) -> None:
                 raise
             else:
                 bg_exec.shutdown(wait=True)
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
