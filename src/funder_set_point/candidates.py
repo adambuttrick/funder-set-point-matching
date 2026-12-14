@@ -75,6 +75,14 @@ _GENERIC_VENUE_TOKENS = frozenset({
 
 _BIT_FLAGS = np.uint64(1) << np.arange(64, dtype=np.uint64)
 
+BIT_FUNDER = 1
+BIT_GOV = 2
+BIT_EDU = 4
+BIT_HEALTH = 8
+BIT_COMPANY = 16
+BIT_NONPROFIT = 32
+BIT_ACTIVE = 64
+
 
 def _strip_accents(s: str) -> str:
     return "".join(c for c in unicodedata.normalize("NFKD", str(s)) if not unicodedata.combining(c))
@@ -205,6 +213,9 @@ class FunderCandidateGenerator:
         self.exact_norm = defaultdict(list)
         synth_uox_lower: dict[str, list[str]] = defaultdict(list)
         seen_uox_pairs: set[tuple[str, str]] = set()
+        primary_norm_vocab: dict[str, int] = {}
+        primary_norm_ids: list[int] = []
+        type_masks: list[int] = []
         vocab = {}
 
         with gzip.open(os.path.join(self.ror_dir, "records.jsonl.gz"), "rt", encoding="utf-8") as f:
@@ -230,6 +241,17 @@ class FunderCandidateGenerator:
                 rtypes = {str(t).lower() for t in (r.get("types") or [])}
                 self.is_funder_or_gov.append(bool(rtypes & {"funder", "government"}))
                 self.is_edu_or_funder.append(bool(rtypes & {"education", "funder"}))
+                type_masks.append(
+                    (BIT_FUNDER if "funder" in rtypes else 0)
+                    | (BIT_GOV if "government" in rtypes else 0)
+                    | (BIT_EDU if "education" in rtypes else 0)
+                    | (BIT_HEALTH if "healthcare" in rtypes else 0)
+                    | (BIT_COMPANY if "company" in rtypes else 0)
+                    | (BIT_NONPROFIT if "nonprofit" in rtypes else 0)
+                    | (BIT_ACTIVE if (r.get("status") or "active").lower() == "active" else 0)
+                )
+                pnorm = " ".join(_WORD_RE.findall(self.tok.fold(r.get("name") or "").lower()))
+                primary_norm_ids.append(primary_norm_vocab.setdefault(pnorm, len(primary_norm_vocab)) if pnorm else -1)
 
                 names = list(
                     dict.fromkeys([r["name"]] + [x["v"] for x in (r.get("labels") or [])] + list(r.get("aliases") or []))
@@ -277,9 +299,64 @@ class FunderCandidateGenerator:
 
         self.synth_uox_lower: dict[str, list[str]] = dict(synth_uox_lower)
         self.active_ids = set(self.ror_by_id)
+        self.primary_norm_id = np.array(primary_norm_ids, dtype=np.int32)
+        self.type_mask = np.array(type_masks, dtype=np.uint16)
+        self._build_lineage_indices()
+        self.ambiguous_name_rors: dict[str, tuple[int, ...]] = {}
         self._tls = threading.local()
         self._build_screen_arrays(vocab)
         self._load_funder_tables()
+
+    def _build_lineage_indices(self):
+        n_recs = len(self.records)
+        parent_sets: list[set[int]] = [set() for _ in range(n_recs)]
+        child_sets: list[set[int]] = [set() for _ in range(n_recs)]
+        uf = list(range(n_recs))
+
+        def find(x: int) -> int:
+            while uf[x] != x:
+                uf[x] = uf[uf[x]]
+                x = uf[x]
+            return x
+
+        def union(a: int, b: int) -> None:
+            ra, rb = find(a), find(b)
+            if ra != rb:
+                if ra < rb:
+                    uf[rb] = ra
+                else:
+                    uf[ra] = rb
+
+        idx_get = self.idx_by_id.get
+        for n, r in enumerate(self.records):
+            rels = r.get("relations") or {}
+            if isinstance(rels, dict):
+                pairs = (
+                    (k, item.get("id") if isinstance(item, dict) else item)
+                    for k in ("parent", "child", "predecessor", "successor")
+                    for item in (rels.get(k) or ())
+                )
+            elif isinstance(rels, list):
+                pairs = ((item.get("type"), item.get("id")) for item in rels if isinstance(item, dict))
+            else:
+                pairs = ()
+            for kind, tid in pairs:
+                if kind not in ("parent", "child", "predecessor", "successor"):
+                    continue
+                m = idx_get(tid)
+                if m is None or m == n:
+                    continue
+                union(n, m)
+                if kind == "parent":
+                    parent_sets[n].add(m)
+                    child_sets[m].add(n)
+                elif kind == "child":
+                    child_sets[n].add(m)
+                    parent_sets[m].add(n)
+
+        self.parent_idx_of = [tuple(sorted(s)) for s in parent_sets]
+        self.child_idx_of = [tuple(sorted(s)) for s in child_sets]
+        self.lineage_comp_id = np.array([find(i) for i in range(n_recs)], dtype=np.int32)
 
     def __getstate__(self):
         state = self.__dict__.copy()
@@ -324,6 +401,17 @@ class FunderCandidateGenerator:
             n,
         )
         self.df, self.idf_of, self.cut = df, idf, cut
+        n_recs = len(self.records)
+        self.var_rec = np.fromiter((rec_i for rec_i, _ in self.variants), np.int32, n)
+        rec_counts = (
+            np.bincount(self.var_rec, minlength=n_recs).astype(np.int32)
+            if n
+            else np.zeros(n_recs, dtype=np.int32)
+        )
+        self.rec_var_offsets = np.empty(n_recs + 1, dtype=np.int32)
+        self.rec_var_offsets[0] = 0
+        np.cumsum(rec_counts, out=self.rec_var_offsets[1:])
+        self.rec_var_ids = np.argsort(self.var_rec, kind="stable").astype(np.int32) if n else np.empty(0, dtype=np.int32)
 
     def _lookup_path(self, filename: str, legacy_subdir: str) -> str:
         return resolve_lookup_path(
@@ -336,8 +424,10 @@ class FunderCandidateGenerator:
 
     def _load_funder_tables(self):
         self.variant_to_rors = defaultdict(list)
+        self.ambiguous_name_rors = {}
         amb_p = self._lookup_path("ambiguous_funder_names_ror.json", "openalex_graph")
         if os.path.exists(amb_p):
+            amb_map: dict[str, list[int]] = defaultdict(list)
             with open(amb_p, encoding="utf-8") as f:
                 amb = json.load(f)
             for name, info in (amb.get("ambiguous_names") or {}).items():
@@ -347,11 +437,15 @@ class FunderCandidateGenerator:
                     rr = resolve_ror(ror, self.active_ids, self.withdrawn)
                     if rr and rr not in self.variant_to_rors[nv]:
                         self.variant_to_rors[nv].append(rr)
-                    if rr and is_short_acr:
+                    if rr:
                         n_idx = self.idx_by_id.get(rr)
                         if n_idx is not None:
-                            self.acr[name].add(n_idx)
-                            self.acr_lower[name.lower()].add(n_idx)
+                            if nv and n_idx not in amb_map[nv]:
+                                amb_map[nv].append(n_idx)
+                            if is_short_acr:
+                                self.acr[name].add(n_idx)
+                                self.acr_lower[name.lower()].add(n_idx)
+            self.ambiguous_name_rors = {k: tuple(v) for k, v in amb_map.items()}
 
         oa_f_p = os.path.join(self.ror_dir, "openalex_funder_to_ror.json")
         if os.path.exists(oa_f_p):
