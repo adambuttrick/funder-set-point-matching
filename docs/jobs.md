@@ -10,10 +10,10 @@ This document explains how to run training, matching, teacher scoring, and evalu
 | `stage2a.sh` | Runs Stage 2A warmup pretraining | 1 x NVIDIA H200 |
 | `stage2_fold.sh` | Trains one Stage 2B cross-validation fold and writes out-of-fold Parquet logits | 1 x NVIDIA H200 |
 | `stage2_final.sh` | Runs Layer-3 out-of-fold audit, fits Platt calibration, and trains the final set model | 1 x NVIDIA H200 |
-| `match.sh` | Matches a file of queries or works on GPU with `--resume` | GPU |
+| `match.sh` | Matches a file of queries or works on one or more GPUs with `--resume` | 1+ GPU |
 | `evaluate.sh` | Runs `evaluate_scorecard` and `wild_eval` on a trained model and candidate directory | GPU |
 
-`lib.sh` provides shared staging, environment setup, atomic bucket copies, and completion marker helpers. `requirements-gpu.txt` supplies the FlashAttention-2 environment dependencies.
+`lib.sh` provides shared staging, `CUDA_VISIBLE_DEVICES`-aware GPU detection, environment setup, atomic bucket copies, and completion marker helpers. `shards.py` shards inference across GPUs and worker processes per GPU, `benchmark_match.py` measures GPU throughput and checks candidate and shard parity, and `requirements-gpu.txt` supplies the FlashAttention-2 and `orjson` GPU environment dependencies.
 
 ## Prerequisites
 
@@ -34,12 +34,14 @@ This document explains how to run training, matching, teacher scoring, and evalu
 | `/dataset` | `hf://datasets/$DATASET`, defaulting to `adambuttrick/funder-set-point-matching-train-validation-test` | Read |
 | `/bucket` | `hf://buckets/$BUCKET`, defaulting to `adambuttrick/funder-set-point-matching-jobs` | Read and write |
 
-The default container image is `ghcr.io/astral-sh/uv:0.12.1-python3.12-trixie`, overridable via `IMAGE`. `submit.sh` supports four wrapper flags before the step name:
+The default container image is `ghcr.io/astral-sh/uv:0.12.1-python3.12-trixie`, overridable via `IMAGE`. `setup_gpu_env` in `lib.sh` verifies that `flash_attn` imports on Linux x86_64 GPU jobs and stops immediately if it fails so a job never falls back silently to padded SDPA.
 
-- `--folds N`: submits `N` detached jobs with `FOLD=0` through `FOLD=N-1`.
-- `--shards N`: submits `N` detached jobs with `SHARD=0` through `SHARD=N-1` and `SHARDS=N`.
-- `--shard-list "0 3 7"`: restricts shard submission to listed indices.
-- `--namespace ORG`: sets the Hugging Face Jobs billing namespace.
+`submit.sh` supports four wrapper flags before the step name:
+
+- `--folds N` submits `N` detached jobs with `FOLD=0` through `FOLD=N-1`.
+- `--shards N` submits `N` detached jobs with `SHARD=0` through `SHARD=N-1` and `SHARDS=N`.
+- `--shard-list "0 3 7"` restricts shard submission to listed indices.
+- `--namespace ORG` sets the Hugging Face Jobs billing namespace.
 
 ## Shared environment variables
 
@@ -53,9 +55,13 @@ Pass step options with `-e NAME=value`:
 | `FORCE` | `0` | Set `1` to rerun sub-stages even when `done.json` exists |
 | `RETRIEVER` | `adambuttrick/funder-set-point-retriever-e5-base` | Retriever path or Hub ID for `match` |
 | `SET_MODEL` | `adambuttrick/funder-set-point-set-model-mmbert-base` | Set model path or Hub ID for `match` |
+| `VECTORS` | `$BUCKET_ROOT/index/ror_vectors.pt` | Cached Stage 1 ROR record vectors for `match` |
 | `INPUT` | none | Input `.txt`, `.jsonl`, or `.jsonl.gz` path for `match` |
 | `OUT` | none | Output `.jsonl` path for `match` |
-| `WORKERS` | auto | CPU worker processes for lexical candidate generation |
+| `PROCS_PER_GPU` | `1` | Worker processes per GPU in `match.sh`. Values above 1 shard via `jobs/shards.py` |
+| `PARTITION` | `hash` | Partition strategy for `jobs/shards.py`, either `hash` or `contiguous` |
+| `DEDUP_CACHE` | `200000` | Cross-chunk LRU cache size passed as `--dedup-cache`. Set `0` to disable caching |
+| `WORKERS` | auto | Lexical CPU workers per match process, defaulting to `PER_PROC - 1` clamped at 1 from the container cgroup CPU quota |
 
 ## Pipeline commands
 
@@ -102,11 +108,44 @@ Pass step options with `-e NAME=value`:
        -e INPUT=/bucket/inputs/queries.jsonl -e OUT=/bucket/runs/my-run/answers.jsonl
    ```
 
+## Sharded inference and throughput tuning
+
+`jobs/match.sh` scales automatically when a job has multiple GPUs or when you set `PROCS_PER_GPU` above 1. On a single H200 with 141 GB VRAM, two worker processes fit in ~15 GB total VRAM and keep the GPU busy across Stage 1 and Stage 2 transitions:
+
+```bash
+jobs/submit.sh match --flavor h200 --timeout 3h --attempts 3 \
+    -e PROCS_PER_GPU=2 -e PARTITION=hash -e DEDUP_CACHE=200000 \
+    -e INPUT=/bucket/inputs/queries.jsonl -e OUT=/bucket/runs/my-run/answers.jsonl
+```
+
+When `N_GPUS * PROCS_PER_GPU > 1`, `match.sh` prepares the run in three steps:
+
+1. Computes per-process CPU budget `PER_PROC` from the container cgroup quota divided by `TOTAL_PARTS` and sets `WORKERS` to `PER_PROC - 1`, clamped at 1, with no 8-worker ceiling. It also pins `OMP_NUM_THREADS` to `2` and scales `RAYON_NUM_THREADS` to `PER_PROC / 3` capped at 8, or `1` when `PER_PROC <= 4`, so shard processes do not oversubscribe CPU cores.
+2. When `MODE` is not `answer` and `OUT` does not exist yet, runs `python -m funder_set_point.match retriever` once on the first visible GPU to build or validate `VECTORS` atomically before spawning workers.
+3. Dispatches `jobs/shards.py` using local scratch `$WORK/parts` for shard input files and `$OUT.parts` on the bucket for `plan.json`, `order.bin`, and shard outputs.
+
+Use the default `PARTITION=hash` for corpora with repeated Mode 1 or Mode 2 funder strings so duplicates land on the same worker and hit `--dedup-cache`. Multi-assertion and contextual works hash on `record_id` to balance load across shards. Use `PARTITION=contiguous` when you want consecutive input rows grouped together without an `order.bin` join file.
+
+To benchmark throughput and verify candidate and shard parity on an H200 container, run `jobs/benchmark_match.py` with `--json-out`:
+
+```bash
+"$PY" "$CODE/jobs/benchmark_match.py" \
+    --dataset-dir "$ROOT_DIR" \
+    --records "$ROOT_DIR/data/ror_records" \
+    --lookups "$ROOT_DIR/data/lookups" \
+    --retriever "$RETRIEVER" \
+    --set-model "$SET_MODEL" \
+    --record-vectors "$VECTORS" \
+    --json-out "$RUN_DIR/benchmark_report.json"
+```
+
 ## Resume behavior
 
 Each training and scoring script writes atomic `done.json` markers to `/bucket/runs/$RUN_ID/...`. Re-running a job with `FORCE=0` skips completed sub-stages automatically.
 
 `match.sh` passes `--resume` on every run and flushes chunks of 100,000 rows to `OUT`, so interrupted or timed-out jobs resume from the last complete output line. Output paths must end in `.jsonl`, not `.gz`, when using `--resume`.
+
+Single-process and sharded runs guard against mismatched resumes. A single-process run fails fast if `$OUT.parts/plan.json` exists from a sharded run, and a sharded run fails fast if a partial `$OUT` exists from a single-process run or if `--gpus`, `--procs-per-gpu`, or `--partition` differs from `$OUT.parts/plan.json`. If `$OUT` already holds every expected output row, `shards.py` cleans up any leftover `$OUT.parts` folder and exits cleanly.
 
 ## Monitoring jobs
 

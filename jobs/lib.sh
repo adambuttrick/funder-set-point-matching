@@ -31,7 +31,17 @@ cpus() {
 }
 
 gpus() {
-    if command -v nvidia-smi >/dev/null 2>&1; then
+    if [ -n "${CUDA_VISIBLE_DEVICES+x}" ]; then
+        awk -F',' '{
+            n = 0
+            for (i = 1; i <= NF; i++) {
+                gsub(/^[[:space:]]+|[[:space:]]+$/, "", $i)
+                v = tolower($i)
+                if (v != "" && v != "-1" && v != "none" && v != "nodevfiles") n++
+            }
+            print n
+        }' <<< "$CUDA_VISIBLE_DEVICES"
+    elif command -v nvidia-smi >/dev/null 2>&1; then
         nvidia-smi -L | grep -c '^GPU' || true
     else
         echo 0
@@ -107,15 +117,23 @@ setup_gpu_env() {
     PY="$WORK/venv/bin/python"
     export PY
 
-    if command -v nvidia-smi >/dev/null 2>&1; then
-        nvidia-smi --query-gpu=name,memory.total --format=csv,noheader >&2 || true
+    local n_gpus
+    n_gpus=$(gpus)
+    if [ "$n_gpus" -gt 0 ]; then
+        if command -v nvidia-smi >/dev/null 2>&1; then
+            nvidia-smi --query-gpu=name,memory.total --format=csv,noheader >&2 || true
+        fi
+        "$PY" -c "import torch; print('torch', torch.__version__, 'cuda', torch.cuda.is_available(), torch.cuda.device_count()); assert torch.cuda.is_available(), 'CUDA is not available'" \
+            || die "CUDA verification failed"
+        if [ "$(uname -s)" = Linux ] && [ "$(uname -m)" = x86_64 ]; then
+            # Without flash-attn the set model falls back to padded SDPA (~5x slower).
+            "$PY" -c "import flash_attn; print('flash_attn', flash_attn.__version__)" \
+                || die "flash_attn verification failed"
+        fi
+    else
+        "$PY" -c "import torch; print('torch', torch.__version__, 'cuda', torch.cuda.is_available(), torch.cuda.device_count())" \
+            || die "PyTorch verification failed"
     fi
-
-    "$PY" -c "import torch; print('torch', torch.__version__, 'cuda', torch.cuda.is_available(), torch.cuda.device_count()); assert torch.cuda.is_available(), 'CUDA is not available'" \
-        || die "CUDA verification failed"
-
-    "$PY" -c "import flash_attn; print('flash_attn', flash_attn.__version__)" \
-        || die "flash_attn verification failed"
 }
 
 _copy_dir_excluding_sentinel() {
