@@ -1415,6 +1415,7 @@ class TestLexicalThroughput(unittest.TestCase):
         with (
             mock.patch.object(stage1_retriever.sys, "platform", "linux"),
             mock.patch.object(stage1_retriever.mp, "get_all_start_methods", return_value=["fork", "spawn"]),
+            mock.patch.object(stage1_retriever.threading, "active_count", return_value=1),
             mock.patch("torch.cuda.is_initialized", return_value=True),
         ):
             self.assertFalse(stage1_retriever._can_use_fork())
@@ -1422,6 +1423,7 @@ class TestLexicalThroughput(unittest.TestCase):
         with (
             mock.patch.object(stage1_retriever.sys, "platform", "linux"),
             mock.patch.object(stage1_retriever.mp, "get_all_start_methods", return_value=["fork", "spawn"]),
+            mock.patch.object(stage1_retriever.threading, "active_count", return_value=1),
             mock.patch("torch.cuda.is_initialized", return_value=False),
         ):
             self.assertTrue(stage1_retriever._can_use_fork())
@@ -1429,9 +1431,32 @@ class TestLexicalThroughput(unittest.TestCase):
         with (
             mock.patch.object(stage1_retriever.sys, "platform", "darwin"),
             mock.patch.object(stage1_retriever.mp, "get_all_start_methods", return_value=["fork", "spawn"]),
+            mock.patch.object(stage1_retriever.threading, "active_count", return_value=1),
             mock.patch("torch.cuda.is_initialized", return_value=False),
         ):
             self.assertFalse(stage1_retriever._can_use_fork())
+
+        started = threading.Event()
+        release = threading.Event()
+
+        def _hold() -> None:
+            started.set()
+            release.wait(timeout=5.0)
+
+        bg = threading.Thread(target=_hold, daemon=True)
+        bg.start()
+        try:
+            self.assertTrue(started.wait(timeout=2.0))
+            self.assertGreater(threading.active_count(), 1)
+            with (
+                mock.patch.object(stage1_retriever.sys, "platform", "linux"),
+                mock.patch.object(stage1_retriever.mp, "get_all_start_methods", return_value=["fork", "spawn"]),
+                mock.patch("torch.cuda.is_initialized", return_value=False),
+            ):
+                self.assertFalse(stage1_retriever._can_use_fork())
+        finally:
+            release.set()
+            bg.join(timeout=2.0)
 
         # _init_fork_cand_worker clamps OMP_NUM_THREADS and torch CPU threads to 1.
         orig_omp = os.environ.get("OMP_NUM_THREADS")

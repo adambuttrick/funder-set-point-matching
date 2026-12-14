@@ -812,7 +812,11 @@ raise SystemExit(f"Unexpected fake_py call: {{sys.argv}}")
     assert all(c["cuda"] in {"3", "7"} for c in worker_calls)
     assert all(c["omp"] == "2" for c in worker_calls)
 
-    # 2. Verify uncapped WORKERS & RAYON_NUM_THREADS math via a mocked cgroup/cpus() override.
+    match_text = match_sh.read_text(encoding="utf-8")
+    budget_start = match_text.index("RAW_GPUS=$(gpus)")
+    budget_end = match_text.index("WORKERS=${WORKERS:-$_default_workers}") + len("WORKERS=${WORKERS:-$_default_workers}")
+    budget_block = match_text[budget_start:budget_end]
+
     math_probe = tmp_path / "probe.sh"
     math_probe.write_text(
         f"""#!/usr/bin/env bash
@@ -820,46 +824,31 @@ set -euo pipefail
 source "{JOBS_DIR / 'lib.sh'}"
 cpus() {{ echo "$FAKE_CPUS"; }}
 gpus() {{ echo "$FAKE_GPUS"; }}
-check_math() {{
-    local FAKE_CPUS=$1 FAKE_GPUS=$2 PROCS_PER_GPU=$3
-    local RAW_GPUS N_GPUS TOTAL_PARTS _avail_cpus PER_PROC _default_workers _default_rayon
-    RAW_GPUS=$(gpus)
-    N_GPUS=$(( RAW_GPUS > 0 ? RAW_GPUS : 1 ))
-    TOTAL_PARTS=$(( N_GPUS * PROCS_PER_GPU ))
-    _avail_cpus=$(cpus)
-    PER_PROC=$(( _avail_cpus / TOTAL_PARTS ))
-    if [ "$PER_PROC" -lt 1 ]; then PER_PROC=1; fi
-    _default_workers=$(( PER_PROC > 1 ? PER_PROC - 1 : 1 ))
-    if [ "$PER_PROC" -le 4 ]; then
-        _default_rayon=1
-    else
-        _default_rayon=$(( PER_PROC / 3 ))
-        if [ "$_default_rayon" -lt 1 ]; then _default_rayon=1; fi
-        if [ "$_default_rayon" -gt 8 ]; then _default_rayon=8; fi
-    fi
-    echo "$TOTAL_PARTS $PER_PROC $_default_workers $_default_rayon"
-}}
+check_math() (
+    FAKE_CPUS=$1 FAKE_GPUS=$2 PROCS_PER_GPU=$3
+    unset OMP_NUM_THREADS RAYON_NUM_THREADS WORKERS
+{budget_block}
+    echo "$TOTAL_PARTS $PER_PROC $WORKERS $RAYON_NUM_THREADS"
+)
 check_math 23 1 1
 check_math 23 1 2
 check_math 192 8 1
 check_math 4 1 1
 check_math 2 2 2
+check_math 5 1 1
 """,
         encoding="utf-8",
     )
     mres = subprocess.run(["bash", str(math_probe)], env=dict(os.environ, WORK=str(tmp_path / "wm")), capture_output=True, text=True)
     assert mres.returncode == 0, mres.stderr
     assert mres.stdout.strip().splitlines() == [
-        "1 23 22 7",   # 23 vCPU / 1 proc -> 22 workers (uncapped!), rayon 7
-        "2 11 10 3",   # 23 vCPU / 2 procs -> 10 workers, rayon 3
-        "8 24 23 8",   # 192 vCPU / 8 procs -> 23 workers, rayon capped at 8
-        "1 4 3 1",     # 4 vCPU -> rayon 1
-        "4 1 1 1",     # 2 vCPU / 4 procs -> clamped to PER_PROC=1, 1 worker, rayon 1
+        "1 23 12 4",
+        "2 11 7 2",
+        "8 24 12 4",
+        "1 4 3 1",
+        "4 1 1 1",
+        "1 5 2 1",
     ]
-
-    # Verify match.sh itself does not cap WORKERS at 8 when cpus() > 9.
-    match_text = match_sh.read_text(encoding="utf-8")
-    assert "_default_workers -gt 8" not in match_text
 
     # 3. MODE=answer skips retriever prewarm.
     invocations.unlink()

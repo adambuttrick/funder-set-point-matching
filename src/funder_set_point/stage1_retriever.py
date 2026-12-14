@@ -26,6 +26,7 @@ import os
 import random
 import sys
 import tempfile
+import threading
 import time
 import unicodedata
 from collections import Counter, defaultdict
@@ -69,8 +70,10 @@ def _ensure_parent_dir(path: str) -> None:
 
 
 def _can_use_fork() -> bool:
-    """Return True when `fork` is available and safe (non-macOS and CUDA not yet initialized)."""
+    """Return True when fork is available, single-threaded, and CUDA is uninitialized."""
     if sys.platform == "darwin" or "fork" not in mp.get_all_start_methods():
+        return False
+    if threading.active_count() != 1:
         return False
     torch_mod = sys.modules.get("torch")
     if torch_mod is not None:

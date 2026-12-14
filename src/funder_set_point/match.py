@@ -102,7 +102,9 @@ def _lex_head_kwargs(two_phase: bool) -> dict:
 
 
 def _can_use_fork() -> bool:
-    if not sys.platform.startswith("linux"):
+    if not sys.platform.startswith("linux") or "fork" not in mp.get_all_start_methods():
+        return False
+    if threading.active_count() != 1:
         return False
     torch_mod = sys.modules.get("torch")
     if torch_mod is not None:
@@ -164,6 +166,14 @@ def _run_lex_worker(task: tuple[dict, int, str, int]) -> list[str]:
     return _WORKER_CAND_GEN.generate_lexical_and_heuristic_candidates(
         san_rec, san_idx, mode, cap=cap, sanitized=(san_rec, san_idx),
         **_lex_head_kwargs(_WORKER_TWO_PHASE),
+    )
+
+
+def _run_lex_full_worker(task: tuple[dict, int, str, int]) -> list[str]:
+    san_rec, san_idx, mode, cap = task
+    assert _WORKER_CAND_GEN is not None
+    return _WORKER_CAND_GEN.generate_lexical_and_heuristic_candidates(
+        san_rec, san_idx, mode, cap=cap, sanitized=(san_rec, san_idx),
     )
 
 
@@ -344,6 +354,7 @@ class FunderMatcher:
             "sanitized_items": sanitized_items,
             "tasks": tasks,
             "task_of_ukey": task_of_ukey,
+            "two_phase": True,
         }
 
     def _lex_chunksize(self, n_tasks: int) -> int:
@@ -357,16 +368,18 @@ class FunderMatcher:
         tasks = plan["tasks"]
         if not tasks or (abort_event is not None and abort_event.is_set()):
             return []
+        use_two_phase = bool(plan.get("two_phase", True))
         if self._lex_pool is not None:
+            worker_fn = _run_lex_worker if use_two_phase else _run_lex_full_worker
             chunksize = self._lex_chunksize(len(tasks))
             if abort_event is None:
-                return self._lex_pool.map(_run_lex_worker, tasks, chunksize=chunksize)
-            async_res = self._lex_pool.map_async(_run_lex_worker, tasks, chunksize=chunksize)
+                return self._lex_pool.map(worker_fn, tasks, chunksize=chunksize)
+            async_res = self._lex_pool.map_async(worker_fn, tasks, chunksize=chunksize)
             while not async_res.ready():
                 if abort_event.wait(0.05):
                     return []
             return async_res.get()
-        head_kw = _lex_head_kwargs(_supports_two_phase(self.cand_gen))
+        head_kw = _lex_head_kwargs(use_two_phase and _supports_two_phase(self.cand_gen))
         out: list[list[str]] = []
         for san_rec, san_idx, mode, cap in tasks:
             if abort_event is not None and abort_event.is_set():
@@ -467,7 +480,7 @@ class FunderMatcher:
             )
         task_of_ukey = plan["task_of_ukey"]
         sanitized_items = plan["sanitized_items"]
-        if lex_by_task is not None and _supports_two_phase(self.cand_gen):
+        if lex_by_task is not None and bool(plan.get("two_phase", True)) and _supports_two_phase(self.cand_gen):
             lex_by_task = self._resolve_tail_deficits(sanitized_items, task_of_ukey, lex_by_task, dense_hits)
 
         cands_uniq: list[list[str]] = []
@@ -757,6 +770,7 @@ def _cmd_run(a, done: int) -> int:
             if next_part is None or abort_event.is_set():
                 return None
             next_plan = matcher._build_candidate_plan(next_part, skip_keys=skip_view)
+            next_plan["two_phase"] = False
             if abort_event.is_set():
                 return None
             next_lex = matcher._solve_lex_tasks(next_plan, abort_event=abort_event)

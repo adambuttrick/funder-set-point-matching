@@ -14,7 +14,7 @@
 #   PROCS_PER_GPU  Worker processes per GPU (default: 1; >1 shards via jobs/shards.py)
 #   PARTITION      Sharding mode for jobs/shards.py: hash (default) or contiguous
 #   DEDUP_CACHE    Cross-chunk LRU cache size passed as --dedup-cache (default: 200000; 0 disables)
-#   WORKERS        CPU worker processes for lexical candidate generation per process (default: max(1, PER_PROC - 1))
+#   WORKERS        CPU worker processes for lexical candidate generation per process (default: min(12, PER_PROC - RAYON_NUM_THREADS - 2) when PER_PROC > 4, else max(1, PER_PROC - 1))
 #   MATCH_ARGS     Extra CLI flags for `funder_set_point.match`
 source "$(dirname "$0")/lib.sh"
 
@@ -43,18 +43,21 @@ TOTAL_PARTS=$(( N_GPUS * PROCS_PER_GPU ))
 _avail_cpus=$(cpus)
 PER_PROC=$(( _avail_cpus / TOTAL_PARTS ))
 if [ "$PER_PROC" -lt 1 ]; then PER_PROC=1; fi
-_default_workers=$(( PER_PROC > 1 ? PER_PROC - 1 : 1 ))
-WORKERS=${WORKERS:-$_default_workers}
 
 export OMP_NUM_THREADS=${OMP_NUM_THREADS:-2}
 if [ "$PER_PROC" -le 4 ]; then
     _default_rayon=1
+    _default_workers=$(( PER_PROC > 1 ? PER_PROC - 1 : 1 ))
 else
-    _default_rayon=$(( PER_PROC / 3 ))
+    _default_rayon=$(( PER_PROC / 4 ))
     if [ "$_default_rayon" -lt 1 ]; then _default_rayon=1; fi
-    if [ "$_default_rayon" -gt 8 ]; then _default_rayon=8; fi
+    if [ "$_default_rayon" -gt 4 ]; then _default_rayon=4; fi
+    _default_workers=$(( PER_PROC - _default_rayon - 2 ))
+    if [ "$_default_workers" -lt 1 ]; then _default_workers=1; fi
+    if [ "$_default_workers" -gt 12 ]; then _default_workers=12; fi
 fi
 export RAYON_NUM_THREADS=${RAYON_NUM_THREADS:-$_default_rayon}
+WORKERS=${WORKERS:-$_default_workers}
 
 need "$INPUT"
 describe_job

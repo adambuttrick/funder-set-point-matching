@@ -58,10 +58,11 @@ Pass step options with `-e NAME=value`:
 | `VECTORS` | `$BUCKET_ROOT/index/ror_vectors.pt` | Cached Stage 1 ROR record vectors for `match` |
 | `INPUT` | none | Input `.txt`, `.jsonl`, or `.jsonl.gz` path for `match` |
 | `OUT` | none | Output `.jsonl` path for `match` |
-| `PROCS_PER_GPU` | `1` | Worker processes per GPU in `match.sh`. Values above 1 shard via `jobs/shards.py` |
+| `PROCS_PER_GPU` | `1` | Worker processes per GPU in `match.sh`. Keep `1` for normal single-GPU runs; values above 1 shard via `jobs/shards.py` |
 | `PARTITION` | `hash` | Partition strategy for `jobs/shards.py`, either `hash` or `contiguous` |
 | `DEDUP_CACHE` | `200000` | Cross-chunk LRU cache size passed as `--dedup-cache`. Set `0` to disable caching |
-| `WORKERS` | auto | Lexical CPU workers per match process, defaulting to `PER_PROC - 1` clamped at 1 from the container cgroup CPU quota |
+| `WORKERS` | auto | Lexical CPU workers per match process, defaulting to the min of 12 and `PER_PROC - RAYON_NUM_THREADS - 2` when `PER_PROC > 4`, or `PER_PROC - 1` clamped at 1 when `PER_PROC <= 4` |
+| `RAYON_NUM_THREADS` | auto | Rust tokenizer threads per match process, defaulting to `PER_PROC / 4` capped at 4 when `PER_PROC > 4`, or `1` when `PER_PROC <= 4` |
 
 ## Pipeline commands
 
@@ -110,7 +111,7 @@ Pass step options with `-e NAME=value`:
 
 ## Sharded inference and throughput tuning
 
-`jobs/match.sh` scales automatically when a job has multiple GPUs or when you set `PROCS_PER_GPU` above 1. On a single H200 with 141 GB VRAM, two worker processes fit in ~15 GB total VRAM and keep the GPU busy across Stage 1 and Stage 2 transitions:
+`jobs/match.sh` scales automatically when a job has multiple GPUs or when you set `PROCS_PER_GPU` above 1. Keep the default `PROCS_PER_GPU=1` for normal single-GPU runs because `PROCS_PER_GPU=2` loads and compiles the models twice at startup and pays off only on multi-million-row runs. On a single H200 with 141 GB VRAM, two worker processes fit in ~15 GB total VRAM and keep the GPU busy across Stage 1 and Stage 2 transitions:
 
 ```bash
 jobs/submit.sh match --flavor h200 --timeout 3h --attempts 3 \
@@ -120,7 +121,7 @@ jobs/submit.sh match --flavor h200 --timeout 3h --attempts 3 \
 
 When `N_GPUS * PROCS_PER_GPU > 1`, `match.sh` prepares the run in three steps:
 
-1. Computes per-process CPU budget `PER_PROC` from the container cgroup quota divided by `TOTAL_PARTS` and sets `WORKERS` to `PER_PROC - 1`, clamped at 1, with no 8-worker ceiling. It also pins `OMP_NUM_THREADS` to `2` and scales `RAYON_NUM_THREADS` to `PER_PROC / 3` capped at 8, or `1` when `PER_PROC <= 4`, so shard processes do not oversubscribe CPU cores.
+1. Computes per-process CPU budget `PER_PROC` from the container cgroup quota divided by `TOTAL_PARTS`. It pins `OMP_NUM_THREADS` to `2` and scales `RAYON_NUM_THREADS` to `PER_PROC / 4` capped at 4 when `PER_PROC > 4`, or `1` when `PER_PROC <= 4`. It then sets `WORKERS` to the min of 12 and `PER_PROC - RAYON_NUM_THREADS - 2` when `PER_PROC > 4`, or `PER_PROC - 1` clamped at 1 when `PER_PROC <= 4`, so lexical workers and tokenizer threads stay within the cgroup CPU budget.
 2. When `MODE` is not `answer` and `OUT` does not exist yet, runs `python -m funder_set_point.match retriever` once on the first visible GPU to build or validate `VECTORS` atomically before spawning workers.
 3. Dispatches `jobs/shards.py` using local scratch `$WORK/parts` for shard input files and `$OUT.parts` on the bucket for `plan.json`, `order.bin`, and shard outputs.
 

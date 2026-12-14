@@ -8,6 +8,7 @@ import json
 import os
 import sys
 import tempfile
+import threading
 import time
 import types
 import unittest
@@ -1563,6 +1564,287 @@ class TestMatchThroughput(unittest.TestCase):
             self.assertEqual(len(dts), 2)
             # Chunk 1 waited on _slow_bg_solve (0.06s), so its recorded duration must reflect that wait.
             self.assertGreaterEqual(dts[1], 0.045)
+
+    def test_can_use_fork_thread_cuda_platform_guards_and_spawn_fallback(self) -> None:
+        fake_torch_uninit = types.SimpleNamespace(cuda=types.SimpleNamespace(is_initialized=lambda: False))
+        fake_torch_init = types.SimpleNamespace(cuda=types.SimpleNamespace(is_initialized=lambda: True))
+
+        with (
+            mock.patch.object(match.sys, "platform", "linux"),
+            mock.patch.object(match.mp, "get_all_start_methods", return_value=["fork", "spawn"]),
+            mock.patch.object(match.threading, "active_count", return_value=1),
+            mock.patch.dict(sys.modules, {"torch": fake_torch_uninit}),
+        ):
+            self.assertTrue(match._can_use_fork())
+
+        with (
+            mock.patch.object(match.sys, "platform", "linux"),
+            mock.patch.object(match.mp, "get_all_start_methods", return_value=["fork", "spawn"]),
+            mock.patch.object(match.threading, "active_count", return_value=1),
+            mock.patch.dict(sys.modules, {"torch": fake_torch_init}),
+        ):
+            self.assertFalse(match._can_use_fork())
+
+        with (
+            mock.patch.object(match.sys, "platform", "darwin"),
+            mock.patch.object(match.mp, "get_all_start_methods", return_value=["fork", "spawn"]),
+            mock.patch.object(match.threading, "active_count", return_value=1),
+            mock.patch.dict(sys.modules, {"torch": fake_torch_uninit}),
+        ):
+            self.assertFalse(match._can_use_fork())
+
+        with (
+            mock.patch.object(match.sys, "platform", "linux"),
+            mock.patch.object(match.mp, "get_all_start_methods", return_value=["spawn"]),
+            mock.patch.object(match.threading, "active_count", return_value=1),
+            mock.patch.dict(sys.modules, {"torch": fake_torch_uninit}),
+        ):
+            self.assertFalse(match._can_use_fork())
+
+        started = threading.Event()
+        release = threading.Event()
+
+        def _hold() -> None:
+            started.set()
+            release.wait(timeout=5.0)
+
+        bg = threading.Thread(target=_hold, daemon=True)
+        bg.start()
+        try:
+            self.assertTrue(started.wait(timeout=2.0))
+            self.assertGreater(threading.active_count(), 1)
+            with (
+                mock.patch.object(match.sys, "platform", "linux"),
+                mock.patch.object(match.mp, "get_all_start_methods", return_value=["fork", "spawn"]),
+                mock.patch.dict(sys.modules, {"torch": fake_torch_uninit}),
+            ):
+                self.assertFalse(match._can_use_fork())
+
+                contexts_requested: list[str] = []
+
+                class _FakePool:
+                    def close(self):
+                        pass
+
+                    def terminate(self):
+                        pass
+
+                    def join(self):
+                        pass
+
+                class _FakeCtx:
+                    def Pool(self, **_kw):
+                        return _FakePool()
+
+                def _spy_get_context(method: str):
+                    contexts_requested.append(method)
+                    return _FakeCtx()
+
+                with tempfile.TemporaryDirectory() as tmp:
+                    rec_dir, lookups_dir = _write_mini_ror_dir(tmp, _sample_ror_rows())
+                    with mock.patch.object(match.mp, "get_context", side_effect=_spy_get_context):
+                        with match.FunderMatcher(
+                            records_dir=rec_dir,
+                            lookups_dir=lookups_dir,
+                            retriever=None,
+                            set_model=None,
+                            workers=2,
+                        ):
+                            pass
+                self.assertEqual(contexts_requested, ["spawn"])
+        finally:
+            release.set()
+            bg.join(timeout=2.0)
+
+    def test_multichunk_run_prefetch_uses_full_pass_and_matches_single_chunk(self) -> None:
+        ror_rows = _sample_ror_rows()
+        ror_nsf = "https://ror.org/021nxhr62"
+        ror_wt = "https://ror.org/029chgv08"
+        ror_nsfc = "https://ror.org/01h0zpd94"
+        ror_ukri = "https://ror.org/001aqnf71"
+        ror_nih = "https://ror.org/01cwqze88"
+
+        class _SingleHitRetriever:
+            def __init__(self, *_a, **_kw):
+                pass
+
+            def search(self, queries, k):
+                return [[ror_nsfc] for _ in queries]
+
+        class _OrderPreservingSetMatcher:
+            @classmethod
+            def from_pretrained(cls, *_a, **_kw):
+                return cls()
+
+            def predict(self, pairs, batch_size=32, batch_tokens=65536):
+                return [[(rid, 0.95) for rid in cands] for _, cands in pairs]
+
+        works = [
+            {
+                "record_id": "w0",
+                "funding_statement": "Supported by National Science Foundation and Wellcome Trust.",
+                "assertions": [{"assertion_idx": 0, "funder_name": "Unknown Org Alpha"}],
+            },
+            {
+                "record_id": "w1",
+                "funding_statement": "Supported by National Institutes of Health and Wellcome Trust.",
+                "assertions": [{"assertion_idx": 0, "funder_name": "Unknown Org Beta"}],
+            },
+            {
+                "record_id": "w2",
+                "funding_statement": "Supported by UK Research and Innovation and NSFC.",
+                "assertions": [{"assertion_idx": 0, "funder_name": "Unknown Org Gamma"}],
+            },
+        ]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            rec_dir, lookups_dir = _write_mini_ror_dir(tmp, ror_rows)
+            in_jsonl = os.path.join(tmp, "works.jsonl")
+            with open(in_jsonl, "w", encoding="utf-8") as f:
+                for row in works:
+                    f.write(json.dumps(row) + "\n")
+
+            def _run_cli(out_name: str, chunk_size: int, workers: int) -> list[dict]:
+                out_p = os.path.join(tmp, out_name)
+                rc = match.main(
+                    [
+                        "run",
+                        "--input", in_jsonl,
+                        "--records", rec_dir,
+                        "--lookups", lookups_dir,
+                        "--retriever", "mock/ret",
+                        "--set-model", "mock/set",
+                        "--out", out_p,
+                        "--dense-k", "1",
+                        "--cap", "4",
+                        "--chunk-size", str(chunk_size),
+                        "--workers", str(workers),
+                    ]
+                )
+                self.assertEqual(rc, 0)
+                with open(out_p, encoding="utf-8") as f:
+                    return [json.loads(line) for line in f if line.strip()]
+
+            with (
+                mock.patch.object(match, "_DenseRetriever", _SingleHitRetriever),
+                mock.patch.object(match, "SetMatcher", _OrderPreservingSetMatcher),
+            ):
+                rows_single = _run_cli("single.jsonl", chunk_size=100, workers=1)
+                self.assertIn(ror_nsf, rows_single[0]["ror_ids"])
+                self.assertIn(ror_wt, rows_single[0]["ror_ids"])
+                self.assertIn(ror_nih, rows_single[1]["ror_ids"])
+                self.assertIn(ror_ukri, rows_single[2]["ror_ids"])
+
+                finish_flags_w1: list[bool] = []
+                solve_flags_w1: list[bool] = []
+                tail_calls_w1: list[int] = []
+                orig_finish = match.FunderMatcher._finish_candidate_plan_unique
+                orig_solve = match.FunderMatcher._solve_lex_tasks
+                orig_tail = match.FunderMatcher._resolve_tail_deficits
+
+                def _spy_finish(self_fm, plan, lex_by_task=None, dense_hits=None):
+                    finish_flags_w1.append(bool(plan.get("two_phase", True)))
+                    return orig_finish(self_fm, plan, lex_by_task=lex_by_task, dense_hits=dense_hits)
+
+                def _spy_solve(self_fm, plan, abort_event=None):
+                    solve_flags_w1.append(bool(plan.get("two_phase", True)))
+                    return orig_solve(self_fm, plan, abort_event=abort_event)
+
+                def _spy_tail(self_fm, sanitized_items, task_of_ukey, lex_by_task, dense_hits):
+                    tail_calls_w1.append(len(finish_flags_w1) - 1)
+                    return orig_tail(self_fm, sanitized_items, task_of_ukey, lex_by_task, dense_hits)
+
+                with (
+                    mock.patch.object(match.FunderMatcher, "_finish_candidate_plan_unique", _spy_finish),
+                    mock.patch.object(match.FunderMatcher, "_solve_lex_tasks", _spy_solve),
+                    mock.patch.object(match.FunderMatcher, "_resolve_tail_deficits", _spy_tail),
+                ):
+                    rows_multi_w1 = _run_cli("multi_w1.jsonl", chunk_size=1, workers=1)
+
+                self.assertEqual(rows_multi_w1, rows_single)
+                self.assertEqual(finish_flags_w1, [True, False, False])
+                self.assertEqual(solve_flags_w1, [False, False])
+                self.assertEqual(tail_calls_w1, [])
+
+                pool_fns: list[object] = []
+                finish_flags_pool: list[bool] = []
+                tail_chunks_pool: list[int] = []
+                pool_lock = threading.Lock()
+                prev_omp = os.environ.get("OMP_NUM_THREADS")
+                torch_mod = sys.modules.get("torch")
+                prev_torch_threads = torch_mod.get_num_threads() if torch_mod is not None and hasattr(torch_mod, "get_num_threads") else None
+                prev_gen, prev_tp = match._WORKER_CAND_GEN, match._WORKER_TWO_PHASE
+
+                class _ImmediateAsync:
+                    def __init__(self, result):
+                        self._result = result
+
+                    def ready(self) -> bool:
+                        return True
+
+                    def get(self):
+                        return self._result
+
+                class _SpyPool:
+                    def map(self, fn, tasks, chunksize=1):
+                        with pool_lock:
+                            pool_fns.append(fn)
+                            return [fn(t) for t in tasks]
+
+                    def map_async(self, fn, tasks, chunksize=1):
+                        return _ImmediateAsync(self.map(fn, tasks, chunksize=chunksize))
+
+                    def close(self):
+                        pass
+
+                    def terminate(self):
+                        pass
+
+                    def join(self):
+                        pass
+
+                class _SpyCtx:
+                    def Pool(self, processes, initializer=None, initargs=()):
+                        if initializer is not None:
+                            initializer(*initargs)
+                        return _SpyPool()
+
+                def _spy_finish_pool(self_fm, plan, lex_by_task=None, dense_hits=None):
+                    finish_flags_pool.append(bool(plan.get("two_phase", True)))
+                    return orig_finish(self_fm, plan, lex_by_task=lex_by_task, dense_hits=dense_hits)
+
+                def _spy_tail_pool(self_fm, sanitized_items, task_of_ukey, lex_by_task, dense_hits):
+                    tail_chunks_pool.append(len(finish_flags_pool) - 1)
+                    return orig_tail(self_fm, sanitized_items, task_of_ukey, lex_by_task, dense_hits)
+
+                try:
+                    with (
+                        mock.patch.object(match, "_can_use_fork", return_value=False),
+                        mock.patch.object(match.mp, "get_context", return_value=_SpyCtx()),
+                        mock.patch.object(match.FunderMatcher, "_finish_candidate_plan_unique", _spy_finish_pool),
+                        mock.patch.object(match.FunderMatcher, "_resolve_tail_deficits", _spy_tail_pool),
+                    ):
+                        rows_multi_pool = _run_cli("multi_pool.jsonl", chunk_size=1, workers=2)
+                finally:
+                    match._WORKER_CAND_GEN = prev_gen
+                    match._WORKER_TWO_PHASE = prev_tp
+                    if prev_omp is None:
+                        os.environ.pop("OMP_NUM_THREADS", None)
+                    else:
+                        os.environ["OMP_NUM_THREADS"] = prev_omp
+                    if prev_torch_threads is not None:
+                        torch_mod.set_num_threads(prev_torch_threads)
+
+                self.assertEqual(rows_multi_pool, rows_single)
+                self.assertEqual(finish_flags_pool, [True, False, False])
+                self.assertEqual(tail_chunks_pool, [0])
+                self.assertEqual(
+                    pool_fns,
+                    [match._run_lex_worker, match._run_lex_full_worker, match._run_lex_full_worker],
+                )
+
+                rows_multi_real_w2 = _run_cli("multi_real_w2.jsonl", chunk_size=1, workers=2)
+                self.assertEqual(rows_multi_real_w2, rows_single)
 
 
 if __name__ == "__main__":
