@@ -453,6 +453,7 @@ def run_infer(args: argparse.Namespace) -> dict:
     wild_rows = read_jsonl_auto(_resolve_wild_jsonl(args))
     blocked = load_all_blocked_fundref_ids(args.root_dir)
     cand_gen = ModeIsolatedCandidateGenerator(args.root_dir, blocked_fundrefs=blocked)
+    cand_gen.gen.blocked_fundrefs = blocked
 
     prepared: list[dict] = []
     unique_queries_ordered: list[str] = []
@@ -752,6 +753,7 @@ def build_queue(args: argparse.Namespace) -> dict:
 
     blocked = load_all_blocked_fundref_ids(args.root_dir)
     cand_gen = ModeIsolatedCandidateGenerator(args.root_dir, blocked_fundrefs=blocked)
+    cand_gen.gen.blocked_fundrefs = blocked
     ror_by_id = cand_gen.ror_by_id
     active_ids = cand_gen.active_ids
     withdrawn = cand_gen.withdrawn

@@ -629,6 +629,7 @@ def score_records_fast(
                 batch_size=batch_size,
                 batch_tokens=batch_tokens,
                 return_full_48=True,
+                seed=seed,
             )
         )
 
@@ -1158,21 +1159,27 @@ def main(argv=None):
         )
         score_records_from_predictions(bench_rows, bench_pred_rows, ror_by_id, is_benchmark=True)
     elif args.fast_model:
-        from funder_set_point.candidates import FunderCandidateGenerator
+        from funder_set_point.data_loader import ModeIsolatedCandidateGenerator
         from funder_set_point.fast_bundle import FunderFastEngine
 
         blocked_fundrefs = load_all_blocked_fundrefs(args.root_dir)
         records_dir = os.path.join(args.root_dir, "data", "ror_records")
         lookups_cand = os.path.join(args.root_dir, "data", "lookups")
         lookups_dir = lookups_cand if os.path.isdir(lookups_cand) else None
-        gen = FunderCandidateGenerator(root_dir=args.root_dir, records_dir=records_dir, lookups_dir=lookups_dir)
+        cand_gen = ModeIsolatedCandidateGenerator(
+            root_dir=args.root_dir,
+            blocked_fundrefs=blocked_fundrefs,
+            records_dir=records_dir,
+            lookups_dir=lookups_dir,
+        )
+        cand_gen.gen.blocked_fundrefs = blocked_fundrefs
         card_texts = build_card_texts(ror_by_id, blocked_fundrefs)
         fast_engine = FunderFastEngine.from_pretrained(
             args.fast_model,
-            records=gen.records,
+            records=cand_gen.gen.records,
             records_dir=records_dir,
             card_texts=card_texts,
-            gen=gen,
+            gen=cand_gen.gen,
             device=args.device,
             fast_cache=args.fast_cache,
             quantize_index=args.quantize_index,

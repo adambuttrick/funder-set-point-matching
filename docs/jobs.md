@@ -10,6 +10,7 @@ This document explains how to run training, matching, teacher scoring, and evalu
 | `stage2a.sh` | Runs Stage 2A warmup pretraining | 1 x NVIDIA H200 |
 | `stage2_fold.sh` | Trains one Stage 2B cross-validation fold and writes out-of-fold Parquet logits | 1 x NVIDIA H200 |
 | `stage2_final.sh` | Runs Layer-3 out-of-fold audit, fits Platt calibration, and trains the final set model | 1 x NVIDIA H200 |
+| `fast_fit.sh` | Trains the interaction scorer, disagreement gate, and shortlist reviewer, then packages a verified `funder-fast-v1` bundle and projected caches | 1 x NVIDIA H200 |
 | `match.sh` | Matches a file of queries or works on one or more GPUs with `--resume` | 1+ GPU |
 | `evaluate.sh` | Runs `evaluate_scorecard` and `wild_eval` on a trained model and candidate directory | GPU |
 
@@ -58,9 +59,9 @@ Pass step options with `-e NAME=value`:
 | `VECTORS` | `$BUCKET_ROOT/index/ror_vectors.pt` | Cached Stage 1 ROR record vectors for full-mode `match` |
 | `FAST` | `0` | Set `1` in `match.sh` to enable opt-in `--fast` mode. Implied when `FAST_MODEL` is non-empty |
 | `FAST_MODEL` | none | Fast bundle path or Hub ID for `match.sh`. Defaults to `adambuttrick/funder-set-point-fast` when `FAST=1` |
-| `FAST_CACHE` | `$BUCKET_ROOT/index/fast_cache.safetensors` | Projected fast cache `.safetensors` path for `match.sh` or `evaluate.sh`. Defaults to `fast_cache_int8.safetensors` in `match.sh` when `QUANTIZE_INDEX=1` |
+| `FAST_CACHE` | `$BUCKET_ROOT/index/fast_cache.safetensors` in `match.sh`, `$WORK/fast_cache.safetensors` in `evaluate.sh` | Projected fast cache `.safetensors` path for `match.sh` or `evaluate.sh`. Defaults to `fast_cache_int8.safetensors` in `match.sh` when `QUANTIZE_INDEX=1`, and defaults to local NVMe in `evaluate.sh` when `FAST_MODEL_DIR` is set so `wild_eval infer` reuses the cache built by `evaluate_scorecard` |
 | `QUANTIZE_INDEX` | `0` | Set `1` to pass `--quantize-index` for int8 projected cache storage in `match.sh` or `evaluate.sh` |
-| `FAST_MODEL_DIR` | none | Fast bundle directory for `evaluate.sh`. Copies the bundle locally and passes `--fast-model` to `evaluate_scorecard` and `wild_eval infer` |
+| `FAST_MODEL_DIR` | none | Fast bundle local directory or Hub repository ID for `evaluate.sh`. Copies local directories to scratch or passes Hub repo IDs directly as `--fast-model` to `evaluate_scorecard` and `wild_eval infer` |
 | `STAGE_MODE` | `full` in training and evaluation, `inference` in `match.sh` | Dataset staging scope for `stage_dataset_to_local`. `inference` copies only `data/ror_records` and `data/lookups` without copying split or pretraining files |
 | `INPUT` | none | Input `.txt`, `.jsonl`, or `.jsonl.gz` path for `match` |
 | `OUT` | none | Output `.jsonl` path for `match` |
@@ -102,27 +103,33 @@ Pass step options with `-e NAME=value`:
    jobs/submit.sh stage2_final --flavor h200 --timeout 6h --detach
    ```
 
-6. Evaluate the final model on all benchmark splits:
+6. Train and package a verified `funder-fast-v1` fast bundle and projected caches:
+
+   ```bash
+   jobs/submit.sh fast_fit --flavor h200 --timeout 6h --attempts 3 --detach
+   ```
+
+7. Evaluate the final model on all benchmark splits:
 
    ```bash
    jobs/submit.sh evaluate --flavor h200 --timeout 2h --detach
    ```
 
-7. Run full-mode inference on new queries or works:
+8. Run full-mode inference on new queries or works:
 
    ```bash
    jobs/submit.sh match --flavor h200 --timeout 3h --attempts 3 \
        -e INPUT=/bucket/inputs/queries.jsonl -e OUT=/bucket/runs/my-run/answers.jsonl
    ```
 
-8. Run opt-in fast inference or fast evaluation:
+9. Run opt-in fast inference or fast evaluation:
 
    ```bash
    jobs/submit.sh match --flavor h200 --timeout 2h --attempts 3 \
        -e FAST=1 -e INPUT=/bucket/inputs/queries.jsonl -e OUT=/bucket/runs/my-run/answers_fast.jsonl
 
    jobs/submit.sh evaluate --flavor h200 --timeout 2h --detach \
-       -e FAST_MODEL_DIR=/bucket/runs/my-run/fast_fit/bundle \
+       -e FAST_MODEL_DIR=/bucket/runs/my-run/fast/bundle \
        -e EVAL_OUT=/bucket/runs/my-run/eval_fast
    ```
 

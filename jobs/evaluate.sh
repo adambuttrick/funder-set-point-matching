@@ -6,8 +6,8 @@
 #   RUN_SCORECARD      Set 1 (default) to run `evaluate_scorecard`, 0 to skip
 #   RUN_WILD           Set 1 (default) to run `wild_eval infer` + `wild_eval score`, 0 to skip
 #   MODEL_DIR          Frozen Stage 2 model dir (default: $RUN_DIR/stage2_final/final_model)
-#   FAST_MODEL_DIR     Optional fast bundle dir to evaluate with --fast-model across scorecard and wild_eval
-#   FAST_CACHE         Optional projected fast cache path forwarded as --fast-cache when FAST_MODEL_DIR is set
+#   FAST_MODEL_DIR     Optional fast bundle dir or HF Hub repo ID to evaluate with --fast-model across scorecard and wild_eval
+#   FAST_CACHE         Projected fast cache path forwarded as --fast-cache when FAST_MODEL_DIR is set (default: $WORK/fast_cache.safetensors)
 #   QUANTIZE_INDEX     Set 1 to pass --quantize-index when FAST_MODEL_DIR is set (default: 0)
 #   CANDIDATES_DIR     Frozen Stage 1 candidates dir (default: $RUN_DIR/stage1/candidates)
 #   RETRIEVER_REPO     Stage 1 retriever repo or local dir for wild_eval (default: adambuttrick/funder-set-point-retriever-e5-base)
@@ -54,15 +54,18 @@ mkdir -p "$WORK/eval"
 
 fast_eval_args=()
 if [ -n "$FAST_MODEL_DIR" ]; then
-    need "$FAST_MODEL_DIR"
-    log "copying fast bundle to local workdir"
-    rm -rf "$WORK/fast_bundle"
-    cp -r "$FAST_MODEL_DIR" "$WORK/fast_bundle"
-    fast_eval_args=(--fast-model "$WORK/fast_bundle")
-    if [ -n "$FAST_CACHE" ]; then
-        mkdir -p "$(dirname "$FAST_CACHE")"
-        fast_eval_args+=(--fast-cache "$FAST_CACHE")
+    if [ -d "$FAST_MODEL_DIR" ]; then
+        log "copying fast bundle to local workdir"
+        rm -rf "$WORK/fast_bundle"
+        cp -r "$FAST_MODEL_DIR" "$WORK/fast_bundle"
+        fast_eval_args=(--fast-model "$WORK/fast_bundle")
+    else
+        log "using fast bundle repository $FAST_MODEL_DIR"
+        fast_eval_args=(--fast-model "$FAST_MODEL_DIR")
     fi
+    FAST_CACHE=${FAST_CACHE:-$WORK/fast_cache.safetensors}
+    mkdir -p "$(dirname "$FAST_CACHE")"
+    fast_eval_args+=(--fast-cache "$FAST_CACHE")
     if [ "$QUANTIZE_INDEX" = "1" ]; then
         fast_eval_args+=(--quantize-index)
     fi

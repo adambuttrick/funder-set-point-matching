@@ -316,7 +316,12 @@ PY
 
 run_preflight_tests() {
     if [ "${RUN_TESTS:-0}" = 1 ]; then
-        log "== pre-flight unittest suite"
-        (cd "$CODE" && run env -u ROOT_DIR -u RUN_DIR -u RUN_ID -u BUCKET_ROOT -u STAGE_LOCAL -u STAGE_MODE "$PY" -m unittest discover -s tests -v)
+        if "$PY" -c "import pytest" >/dev/null 2>&1; then
+            log "== pre-flight pytest suite"
+            (cd "$CODE" && run env -u ROOT_DIR -u RUN_DIR -u RUN_ID -u BUCKET_ROOT -u STAGE_LOCAL -u STAGE_MODE "$PY" -m pytest -q)
+        else
+            log "== pre-flight unittest suite"
+            (cd "$CODE" && run env -u ROOT_DIR -u RUN_DIR -u RUN_ID -u BUCKET_ROOT -u STAGE_LOCAL -u STAGE_MODE "$PY" -m unittest discover -s tests -v)
+        fi
     fi
 }

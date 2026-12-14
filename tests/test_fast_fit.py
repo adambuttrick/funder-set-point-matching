@@ -6,6 +6,7 @@ import hashlib
 import json
 import math
 import os
+import random
 from pathlib import Path
 import subprocess
 import tempfile
@@ -22,7 +23,11 @@ from sentence_transformers.models import Normalize, Pooling, Transformer as STTr
 from tokenizers import Tokenizer as HFTokenizer, models, pre_tokenizers, processors
 from transformers import BertConfig, BertModel, PreTrainedTokenizerFast, XLMRobertaConfig, XLMRobertaModel
 
-from funder_set_point import fast_fit
+from types import SimpleNamespace
+from funder_set_point import fast_bundle, fast_fit, fast_fit_data, stage2_set_model
+from funder_set_point.data_loader import ModeIsolatedCandidateGenerator
+from funder_set_point.fast_features import QueryRoutingMeta
+from funder_set_point.hub_set_model import SetMatcher
 from funder_set_point.candidates import FunderCandidateGenerator
 from funder_set_point.data_loader import format_compact_ror_card
 from funder_set_point.fast_bundle import FunderFastEngine, ensure_fast_cache, verify_fast_bundle
@@ -256,8 +261,11 @@ class TestFastFitPrimitives(unittest.TestCase):
         self.assertEqual(float(empty.item()), 0.0)
 
     def test_shortlist_twin_augmentation_preserves_width_and_zeros_labels(self) -> None:
-        ror_by_id = {r["ror_id"]: r for r in _make_mini_records()}
+        self.assertFalse(hasattr(fast_fit, "apply_shortlist_augmentations"))
+        ror_by_id = {r["ror_id"]: dict(r) for r in _make_mini_records()}
         gold = "https://ror.org/040gcmg81"  # National Cancer Institute (US)
+        ror_by_id[gold]["fundref_ids"] = ["100000054"]
+        ror_by_id["https://ror.org/001aqnf71"]["fundref_ids"] = ["501100000265"]
         short_c = [gold, "https://ror.org/001aqnf71", "https://ror.org/03x94j517", "https://ror.org/042nb2s44"]
 
         triggered = None
@@ -267,7 +275,7 @@ class TestFastFitPrimitives(unittest.TestCase):
                 "s": "[TARGET] name: National Cancer Institute",
                 "c": list(short_c), "y": [1.0, 0.0, 0.0, 0.0], "m": [1, 0, 1, 1], "w": 1.0,
             }
-            aug = fast_fit.apply_shortlist_augmentations(row, ror_by_id, seed=1363, epoch_idx=0)
+            aug = stage2_set_model.apply_training_augmentations(row, short_c, ror_by_id, seed=1363, epoch_idx=0, preserve_width=True)
             if any(c.startswith("__twin__:") for c in aug["c"]):
                 triggered = aug
                 break
@@ -280,8 +288,17 @@ class TestFastFitPrimitives(unittest.TestCase):
         self.assertEqual(len(twins), 1)
         self.assertEqual(triggered["y"], [0.0, 0.0, 0.0, 0.0])
         self.assertEqual(triggered["m"], [1, 1, 1, 1])
-        # One non-gold slot was replaced, leaving 2 original distractors + gold + twin.
         self.assertEqual(len(set(triggered["c"]) & set(short_c)), 3)
+
+        # Single-slot gold shortlist must skip twin injection when preserve_width=True.
+        for idx in range(200):
+            single_row = {
+                "record_id": f"single:{idx}", "assertion_idx": 0, "mode": "funder_string",
+                "s": "[TARGET] name: National Cancer Institute",
+                "c": [gold], "y": [1.0], "w": 1.0, "gold_ror_ids": [gold],
+            }
+            aug_s = stage2_set_model.apply_training_augmentations(single_row, [gold], ror_by_id, seed=1363, epoch_idx=0, preserve_width=True)
+            self.assertEqual(aug_s["c"], [gold])
 
         # Geo qualifier in [TARGET] name suppresses twin injection across all seeds.
         for idx in range(200):
@@ -290,23 +307,55 @@ class TestFastFitPrimitives(unittest.TestCase):
                 "s": "[TARGET] name: National Cancer Institute United States",
                 "c": list(short_c), "y": [1.0, 0.0, 0.0, 0.0], "w": 1.0,
             }
-            aug_geo = fast_fit.apply_shortlist_augmentations(geo_row, ror_by_id, seed=1363, epoch_idx=0)
+            aug_geo = stage2_set_model.apply_training_augmentations(geo_row, short_c, ror_by_id, seed=1363, epoch_idx=0, preserve_width=True)
             self.assertFalse(any(c.startswith("__twin__:") for c in aug_geo["c"]))
 
-        # Verify NIL [WORK] bleed picks exclusively from short_c.
+        # Missed-gold positive shortlist (y all 0, non-empty gold_ror_ids) must NEVER receive NIL [WORK] bleed.
+        for idx in range(200):
+            missed_pos_row = {
+                "record_id": f"missed:{idx}", "assertion_idx": 0, "mode": "work_metadata",
+                "s": "[TARGET] name: National Cancer Institute [WORK] cc: US",
+                "c": list(short_c[1:]), "y": [0.0, 0.0, 0.0], "w": 1.0, "gold_ror_ids": [gold],
+            }
+            aug_m = stage2_set_model.apply_training_augmentations(missed_pos_row, short_c[1:], ror_by_id, seed=1363, epoch_idx=0, preserve_width=True)
+            self.assertNotIn("affil_ror:", aug_m["s"])
+
+        # True NIL (y all 0, empty gold_ror_ids) DOES get [WORK] bleed picking from short_c.
         bleed_seen = False
         for idx in range(200):
             nil_row = {
                 "record_id": f"nil:{idx}", "assertion_idx": 0, "mode": "work_metadata",
                 "s": "[TARGET] name: Unknown Funder [WORK] cc: US",
-                "c": list(short_c), "y": [0.0, 0.0, 0.0, 0.0], "w": 1.0,
+                "c": list(short_c), "y": [0.0, 0.0, 0.0, 0.0], "w": 1.0, "gold_ror_ids": [],
             }
-            aug_nil = fast_fit.apply_shortlist_augmentations(nil_row, ror_by_id, seed=1363, epoch_idx=0)
+            aug_nil = stage2_set_model.apply_training_augmentations(nil_row, short_c, ror_by_id, seed=1363, epoch_idx=0, preserve_width=True)
             if "affil_ror:" in aug_nil["s"]:
                 bleed_seen = True
                 self.assertTrue(any(cid in aug_nil["s"] for cid in short_c))
                 break
         self.assertTrue(bleed_seen)
+
+        # Sibling ID perturbation must pick a non-gold distractor even when gold is last in cands,
+        # and must fall back to strip_only when all candidates are gold.
+        gold_last = ["https://ror.org/001aqnf71", "https://ror.org/03x94j517", gold]
+        for idx in range(200):
+            sib_row = {
+                "record_id": f"sib:{idx}", "assertion_idx": 0, "mode": "assertion_set",
+                "s": "[TARGET] name: National Cancer Institute [SIBLINGS] name: UKRI ; id: fundref:501100000265",
+                "c": list(gold_last), "y": [0.0, 0.0, 1.0], "w": 1.0, "gold_ror_ids": [gold],
+            }
+            aug_sib = stage2_set_model.apply_training_augmentations(sib_row, gold_last, ror_by_id, seed=1363, epoch_idx=0, preserve_width=True)
+            self.assertNotIn("100000054", aug_sib["s"])
+            self.assertNotIn(gold, aug_sib["s"])
+        for idx in range(200):
+            all_gold_row = {
+                "record_id": f"allg:{idx}", "assertion_idx": 0, "mode": "assertion_set",
+                "s": "[TARGET] name: National Cancer Institute [SIBLINGS] name: UKRI ; id: fundref:501100000265",
+                "c": [gold], "y": [1.0], "w": 1.0, "gold_ror_ids": [gold],
+            }
+            aug_ag = stage2_set_model.apply_training_augmentations(all_gold_row, [gold], ror_by_id, seed=1363, epoch_idx=0, preserve_width=True)
+            self.assertNotIn("100000054", aug_ag["s"])
+            self.assertNotIn(gold, aug_ag["s"])
 
     def test_parser_production_defaults(self) -> None:
         args = fast_fit.build_parser().parse_args([
@@ -381,6 +430,10 @@ class TestFastFitEndToEndCPU(unittest.TestCase):
         (splits_dir / "unseen_ror_ids.json").write_text(
             json.dumps({"all_sealed_unseen_ror_ids": [SEALED_ROR], "active_unseen_rors": [SEALED_ROR]}),
             encoding="utf-8",
+        )
+        _write_jsonl_gz(
+            splits_dir / "ror_strata_metadata.json.gz",
+            [{"ambiguous_homonym_norms": ["National Science Foundation", "NSF"]}],
         )
 
         tok = _build_wordlevel_tokenizer()
@@ -577,9 +630,12 @@ class TestFastFitEndToEndCPU(unittest.TestCase):
                 order_log.append("open_index")
                 return orig_open(*a, **kw)
 
+            token_pinned: list[bool] = []
+
             def _track_chunks(*a, **kw):
                 batch_out, metas_out = orig_chunks(*a, **kw)
                 token_devices.append(batch_out.tokens.device.type)
+                token_pinned.append(bool(batch_out.tokens.is_pinned()))
                 return batch_out, metas_out
 
             cli_args = [
@@ -616,10 +672,12 @@ class TestFastFitEndToEndCPU(unittest.TestCase):
             ):
                 summary = fast_fit.main(cli_args)
 
-            # Pre-CUDA lexical pool ran strictly before opening the interaction index, and tokens stayed on CPU.
+            # Pre-CUDA lexical pool ran strictly before opening the interaction index, and tokens stayed pageable on CPU.
             self.assertEqual(order_log[:2], ["pre_cuda_lex", "open_index"])
             self.assertEqual(len(token_devices), 2)
             self.assertTrue(all(d == "cpu" for d in token_devices))
+            self.assertTrue(all(not p for p in token_pinned))
+            self.assertFalse((work_dir / "raw_passage_cache.safetensors").exists())
 
             # Verify sealed unseen and 1-hop neighbor filtering on Stage 2A prepared parquet.
             s2a_prep = pq.read_table(str(work_dir / "stage2a_prepared.parquet")).to_pylist()
@@ -689,6 +747,215 @@ class TestFastFitEndToEndCPU(unittest.TestCase):
             ):
                 resumed = fast_fit.main(cli_args)
             self.assertEqual(resumed["records_sha256"], summary["records_sha256"])
+
+            # Verify upstream input_fingerprint invalidates Step 2+ (while still skipping Step 1!) when a Step 2 hyperparam changes.
+            s2_before = json.loads((work_dir / "step2_scorer.done").read_text(encoding="utf-8"))["input_fingerprint"]
+            cli_args_changed = [*cli_args, "--scorer-s2-lr", "0.0002"]
+            with mock.patch.object(fast_fit, "_step1_stage2a_distill", side_effect=AssertionError("step1 should still skip")):
+                rerun = fast_fit.main(cli_args_changed)
+            s2_after = json.loads((work_dir / "step2_scorer.done").read_text(encoding="utf-8"))["input_fingerprint"]
+            self.assertNotEqual(s2_before, s2_after)
+            self.assertEqual(rerun["schema"], "funder-fast-v1")
+
+            # Verify quantize_fast_cache fast-path hook is invoked when present on fast_bundle.
+            q_calls: list[tuple[str, str]] = []
+            def _fake_quant(src_p, dst_p):
+                q_calls.append((str(src_p), str(dst_p)))
+                return True
+            parsed_args = fast_fit.build_parser().parse_args(cli_args)
+            with (
+                mock.patch.object(fast_bundle, "quantize_fast_cache", _fake_quant, create=True),
+                mock.patch.object(fast_fit, "ensure_fast_cache", return_value=False) as mock_efc,
+            ):
+                c_res = fast_fit._ensure_bundle_caches(parsed_args, fx["ror_dir"], torch.device("cpu"))
+            self.assertEqual(q_calls, [(str(cache_fp), str(cache_q))])
+            self.assertTrue(c_res["quantized_cache"])
+            self.assertEqual(mock_efc.call_count, 1)
+
+    def test_stage2a_missed_gold_drop_teacher_guards_pos_weight_and_rule2_hazard(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            fx = self._build_fixture(tmp)
+            tok = _build_wordlevel_tokenizer()
+
+            # 1. Contextual pos_weight logit unbiasing on uncalibrated stage2a_teacher_model.
+            uncal_dir = _make_tiny_set_model(tmp / "uncal_s2a", tok, seed=404)
+            (uncal_dir / "set_model_config.json").write_text(
+                json.dumps({"query_max_tokens": 64, "card_max_tokens": 32, "max_tokens": 480, "threshold": 0.5, "calibration": {"a": 1.0, "b": 0.0}}),
+                encoding="utf-8",
+            )
+            records = _make_mini_records()
+            card_texts = {r["ror_id"]: format_compact_ror_card(r) for r in records}
+            teacher = SetMatcher(str(uncal_dir), record_texts=card_texts, device="cpu", compile=False)
+            c2 = ["https://ror.org/021nxhr62", "https://ror.org/040gcmg81"]
+            items = [
+                ("[TARGET] name: National Science Foundation", c2),
+                ("[TARGET] name: National Science Foundation [WORK] cc: US", c2),
+            ]
+            with mock.patch.object(teacher, "_raw_flat_scores", return_value=(np.zeros(4, dtype=np.float32), None, np.array([0, 2, 4]))):
+                scored = fast_fit_data._score_stage2a_teacher_chunk(teacher, items, pos_weight=2.0, batch_size=4, batch_tokens=1024)
+            self.assertAlmostEqual(scored[0][0][1], 0.5, places=5)
+            self.assertAlmostEqual(scored[1][0][1], 1.0 / 3.0, places=5)
+
+            # 2. Missing or final-identical --stage2a-teacher-model rejected when startlux_unlabeled rows exist.
+            base_argv = [
+                "--root-dir", str(fx["root"]), "--retriever-dir", str(fx["retriever"]),
+                "--fold0-set-model", str(fx["fold0_model"]), "--final-set-model", str(fx["final_model"]),
+                "--train-candidates-parquet", str(fx["cand_pq"]), "--oof-dir", str(fx["oof_dir"]),
+                "--cleaned-manifest", str(fx["cleaned_manifest"]), "--work-dir", str(tmp / "w_err"),
+                "--out-bundle-dir", str(tmp / "b_err"), "--device", "cpu", "--workers", "1",
+            ]
+            with self.assertRaisesRegex(ValueError, "--stage2a-teacher-model is required"):
+                fast_fit.main(base_argv)
+            with self.assertRaisesRegex(ValueError, "--stage2a-teacher-model is required"):
+                fast_fit.main([*base_argv, "--stage2a-teacher-model", str(fx["final_model"])])
+
+            # 3. Stage-1-missed non-StartLux positive row is DROPPED (never emitted as all-0.0 false NIL),
+            #    and Rule 2 bare-scheme StartLux hazard is DROPPED (dropped_teacher_rule2_rule4 >= 1).
+            pub_rors = [r["ror_id"] for r in records if r["ror_id"] not in (SEALED_ROR, SEALED_NEIGHBOR_ROR)]
+            custom_s2a = tmp / "custom_s2a.jsonl.gz"
+            _write_jsonl_gz(custom_s2a, [
+                {
+                    "record_id": "missed_gold_syn", "assertion_idx": 0, "mode": "funder_string", "src": "messy_synthetic",
+                    "s": "[TARGET] name: Modern Research Board", "c": ["https://ror.org/099new002", pub_rors[0]],
+                    "y": [1.0, 0.0], "m": [1, 1], "w": 0.1,
+                },
+                {
+                    "record_id": "kept_pos_syn", "assertion_idx": 0, "mode": "funder_string", "src": "messy_synthetic",
+                    "s": "[TARGET] name: National Cancer Institute", "c": ["https://ror.org/040gcmg81", pub_rors[0]],
+                    "y": [1.0, 0.0], "m": [1, 1], "w": 0.1,
+                },
+                {
+                    "record_id": "rule2_hazard_sl", "assertion_idx": 0, "mode": "funder_string", "src": "startlux_unlabeled",
+                    "s": "[TARGET] name: Horizon 2020", "c": pub_rors[:4], "y": [0.0] * 4, "m": [1] * 4, "w": 0.1,
+                },
+            ])
+            args = fast_fit.build_parser().parse_args([
+                *base_argv, "--stage2a-teacher-model", str(uncal_dir), "--stage2a-rows", str(custom_s2a),
+                "--cap", "2", "--dense-k", "1", "--query-max-tokens", "64", "--record-max-tokens", "64",
+                "--query-tokens", "16", "--record-tokens", "16",
+            ])
+            (tmp / "w_s1").mkdir(parents=True, exist_ok=True)
+            args.work_dir = str(tmp / "w_s1")
+            cand_gen = ModeIsolatedCandidateGenerator(root_dir=str(fx["root"]), blocked_fundrefs=frozenset())
+            cand_gen.gen.blocked_fundrefs = frozenset()
+            ctx = SimpleNamespace(
+                args=args, work_dir=Path(args.work_dir), dev=None, blocked_fundrefs=frozenset(), cand_gen=cand_gen,
+                records=cand_gen.gen.records, ror_by_id=cand_gen.ror_by_id, card_texts=card_texts,
+                sealed_unseen={SEALED_ROR}, sealed_and_neighbors={SEALED_ROR, SEALED_NEIGHBOR_ROR},
+                mentions_fn=None, extra_aliases={},
+            )
+
+            def _force_pools(_san_rec, _san_idx, _mode, **_kw):
+                qt = _kw.get("query_text") or ""
+                if "Modern Research Board" in qt:
+                    # Miss gold 099new002 intentionally!
+                    return [pub_rors[0], pub_rors[1]], {}
+                return ["https://ror.org/040gcmg81", pub_rors[0]], {}
+
+            with (
+                mock.patch.object(cand_gen, "merge_and_shuffle_candidates", side_effect=_force_pools),
+                mock.patch.object(fast_fit_data, "_score_stage2a_teacher_chunk", return_value=[[("https://ror.org/040gcmg81", 0.91), (pub_rors[0], 0.05)]]),
+            ):
+                _, s1_stats = fast_fit._step1_stage2a_distill(ctx)
+            self.assertEqual(s1_stats["counts"].get("dropped_missed_gold_synth"), 1)
+            self.assertEqual(s1_stats["counts"].get("dropped_teacher_rule2_rule4"), 1)
+            prep = pq.read_table(str(Path(args.work_dir) / "stage2a_prepared.parquet")).to_pylist()
+            self.assertEqual(len(prep), 1)
+            self.assertIn("National Cancer Institute", prep[0]["s"])
+
+    def test_stage2b_sealed_masking_leak_free_fold0_and_reviewer_pos_weights(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            fx = self._build_fixture(tmp)
+            records = _make_mini_records()
+            ror_by_id = {r["ror_id"]: r for r in records}
+            cand_gen = ModeIsolatedCandidateGenerator(root_dir=str(fx["root"]), blocked_fundrefs=frozenset())
+            cand_gen.gen.blocked_fundrefs = frozenset()
+
+            # 1. _compute_stage2b_mask requires explicit `sealed` parameter (no default).
+            with self.assertRaises(TypeError):
+                fast_fit_data._compute_stage2b_mask("[TARGET] name: NCI", [SEALED_ROR], set(), "", ror_by_id, set(), None, {})
+
+            # 2. _build_s2b_shortlist_rows masks sealed_unseen RORs (m == 0) in shortlist targets.
+            pool = ["https://ror.org/040gcmg81", SEALED_ROR, "https://ror.org/001aqnf71", "https://ror.org/03x94j517"]
+            s2b_by_key = {
+                ("r1", 0, "funder_string"): {
+                    "row_idx": 0, "query_text": "[TARGET] name: National Cancer Institute",
+                    "cands_48": pool, "gold_ror_ids": ["https://ror.org/040gcmg81"], "split_origin": "master_annotated",
+                }
+            }
+            probs = np.array([[0.9, 0.85, 0.2, 0.1]], dtype=np.float32)
+            metas = [QueryRoutingMeta(False, True, False, (0, 1, 2, 3), (0, 1, 2, 3), (True, False, False, False))]
+            focals = [{"record_id": "r1", "assertion_idx": 0, "supported_modes": ["funder_string"], "sample_weight": 1.0, "split_origin": "master_annotated"}]
+            sl_rows = fast_fit_data._build_s2b_shortlist_rows(
+                focals, s2b_by_key, probs, metas, ror_by_id,
+                router=FunderBenefitRouter(), cand_gen=cand_gen, rng=random.Random(1363),
+                seed=1363, sealed={SEALED_ROR}, augment=False,
+            )
+            self.assertEqual(len(sl_rows), 1)
+            self.assertIn(SEALED_ROR, sl_rows[0]["c"])
+            sealed_idx = sl_rows[0]["c"].index(SEALED_ROR)
+            self.assertEqual(sl_rows[0]["m"][sealed_idx], 0)
+
+            # 3. _load_stage2b_data builds strictly leak-free targets_fold0 (pure gold, ignoring OOF logits)
+            #    while targets_final blends 0.75 * gold + 0.25 * oof_prob and masks sealed_unseen in both.
+            c_rows = pq.read_table(str(fx["cand_pq"])).to_pylist()
+            for r in c_rows:
+                if r["record_id"] == "w_tr_1" and r["mode"] == "funder_string":
+                    r["merged_cands_48"][-1] = SEALED_ROR
+            pq.write_table(pa.Table.from_pylist(c_rows), str(fx["cand_pq"]))
+            f1_p = fx["oof_dir"] / "oof_fold_2.parquet"
+            f1_rows = pq.read_table(str(f1_p)).to_pylist()
+            for r in f1_rows:
+                if r["record_id"] == "w_tr_1" and r["mode"] == "funder_string":
+                    r["logits"] = [8.0 for _ in r["cands"]]
+            pq.write_table(pa.Table.from_pylist(f1_rows), str(f1_p))
+
+            args = fast_fit.build_parser().parse_args([
+                "--root-dir", str(fx["root"]), "--retriever-dir", str(fx["retriever"]),
+                "--stage2a-teacher-model", str(fx["s2a_model"]),
+                "--fold0-set-model", str(fx["fold0_model"]), "--final-set-model", str(fx["final_model"]),
+                "--train-candidates-parquet", str(fx["cand_pq"]), "--oof-dir", str(fx["oof_dir"]),
+                "--cleaned-manifest", str(fx["cleaned_manifest"]), "--stage2-platt-json", str(fx["platt_json"]),
+                "--work-dir", str(tmp / "w_s2b"), "--out-bundle-dir", str(tmp / "b_s2b"),
+                "--cap", "10", "--device", "cpu",
+            ])
+            ctx = SimpleNamespace(
+                args=args, work_dir=Path(args.work_dir), dev=torch.device("cpu"), blocked_fundrefs=frozenset(),
+                cand_gen=cand_gen, records=records, ror_by_id=ror_by_id,
+                card_texts={r["ror_id"]: format_compact_ror_card(r) for r in records},
+                sealed_unseen={SEALED_ROR}, sealed_and_neighbors={SEALED_ROR, SEALED_NEIGHBOR_ROR},
+                mentions_fn=None, extra_aliases={},
+            )
+            fast_fit_data._load_stage2b_data(ctx)
+            row_tr1 = ctx.s2b_by_key[("w_tr_1", 0, "funder_string")]
+            gold_set = set(row_tr1["gold_ror_ids"])
+            for cid, t0, tfin in zip(row_tr1["cands_48"], row_tr1["targets_fold0"], row_tr1["targets_final"], strict=True):
+                if cid == SEALED_ROR:
+                    self.assertEqual(t0, -1.0)
+                    self.assertEqual(tfin, -1.0)
+                elif cid in gold_set:
+                    self.assertEqual(t0, 1.0)
+                else:
+                    # targets_fold0 must stay pure gold 0.0 despite +8.0 OOF logit; targets_final blends ~0.25!
+                    self.assertEqual(t0, 0.0)
+                    self.assertGreater(tfin, 0.2)
+
+            # 4. _train_reviewer_stages passes pos_weight=1.0 for Stage 1 and args.pos_weight for Stage 2.
+            s2a_sl = tmp / "s2a_sl.jsonl.gz"
+            _write_jsonl_gz(s2a_sl, [{"s": "[TARGET] name: NCI", "c": pool[:2], "y": [0.8, 0.1], "w": 1.0, "mode": "funder_string"}])
+            seen_pw: dict[str, float] = {}
+            def _fake_train(**kw):
+                seen_pw[kw["tag"]] = float(kw["pos_weight"])
+                return {"steps": 1}
+            with mock.patch.object(stage2_set_model, "train_model_epochs", side_effect=_fake_train):
+                fast_fit._train_reviewer_stages(
+                    ctx, str(fx["final_model"]), s2a_sl, focals, probs, metas,
+                    FunderBenefitRouter(), set(), 1, "rev", 131,
+                )
+            self.assertEqual(seen_pw["rev_s1"], 1.0)
+            self.assertEqual(seen_pw["rev_s2"], 2.0)
 
 
 if __name__ == "__main__":

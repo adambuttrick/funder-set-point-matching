@@ -375,6 +375,8 @@ def measure_workload(
             _cuda_sync(dev)
             stage2_times.append(time.perf_counter() - t0)
             stage2_peaks.append(_cuda_peak_gib(dev))
+        s2_plan.clear()
+        del s2_plan, s2_cands_uniq
     else:
         for _ in range(repeat):
             _cuda_reset_peak(dev)
@@ -585,9 +587,13 @@ def verify_packed_backward(matcher: FunderMatcher, sample_items: list[tuple[str,
     dev = sm.device
     amp_dtype = cuda_amp_dtype(dev)
     was_training = model.training
+    params = list(model.parameters())
+    orig_req_grad = [p.requires_grad for p in params]
     model.train()
     model.zero_grad(set_to_none=True)
     try:
+        for p in params:
+            p.requires_grad_(True)
         with torch.enable_grad():
             plan = packer.plan(nonempty)
             sel = list(range(len(nonempty)))
@@ -621,6 +627,8 @@ def verify_packed_backward(matcher: FunderMatcher, sample_items: list[tuple[str,
         }
     finally:
         model.zero_grad(set_to_none=True)
+        for p, orig in zip(params, orig_req_grad, strict=True):
+            p.requires_grad_(orig)
         model.train(was_training)
         _cuda_sync(dev)
 
@@ -1056,7 +1064,22 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     shards_script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "shards.py")
+    need_subproc = (not a.skip_dedup_benchmark and bool(mode1_rows)) or (not a.skip_shard_parity and bool(parity_items))
     with tempfile.TemporaryDirectory(prefix="funder_bench_") as tmp_dir:
+        if use_fast and not a.fast_cache and need_subproc:
+            from funder_set_point.fast_bundle import ensure_fast_cache
+
+            tmp_cache_name = "fast_cache_int8.safetensors" if a.quantize_index else "fast_cache.safetensors"
+            tmp_cache = os.path.join(tmp_dir, tmp_cache_name)
+            ensure_fast_cache(
+                eff_fast_model,
+                records_dir,
+                tmp_cache,
+                quantize_index=a.quantize_index,
+                device=a.device,
+            )
+            single_match_args = [*single_match_args, "--fast-cache", tmp_cache]
+            shard_match_args = [*shard_match_args, "--fast-cache", tmp_cache]
         if not a.skip_dedup_benchmark and mode1_rows:
             corpus_rows = build_repeated_corpus(mode1_rows, mode1_weights, size=a.corpus_size, seed=a.seed)
             report["mode1_corpus_dedup_cache"] = measure_dedup_cache_corpus(

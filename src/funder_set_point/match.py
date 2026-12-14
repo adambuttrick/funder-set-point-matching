@@ -52,6 +52,8 @@ from funder_set_point.records import default_root_dir, resolve_ror
 DEFAULT_RETRIEVER_REPO = "adambuttrick/funder-set-point-retriever-e5-base"
 DEFAULT_SET_MODEL_REPO = "adambuttrick/funder-set-point-set-model-mmbert-base"
 DEFAULT_FAST_MODEL = "adambuttrick/funder-set-point-fast"
+_FAST_ENCODE_SUBBATCH = 4096
+_MATCH_INPUT_CHUNK = 16384
 
 _FORK_CAND_GENS: dict[str, ModeIsolatedCandidateGenerator] = {}
 _FORK_FREEZE_LOCK = threading.Lock()
@@ -130,6 +132,7 @@ def _init_lex_worker(
             root_dir=root_dir, blocked_fundrefs=blocked_fundrefs,
             records_dir=records_dir, lookups_dir=lookups_dir,
         )
+        _WORKER_CAND_GEN.gen.blocked_fundrefs = blocked_fundrefs
     _WORKER_TWO_PHASE = _supports_two_phase(_WORKER_CAND_GEN)
 
 
@@ -173,7 +176,16 @@ class _FastRetrieverProxy:
     def search(self, texts: list[str], k: int = 32) -> list[list[str]]:
         if not texts:
             return []
-        _, hits = self._engine.encode_and_retrieve(texts, k=k, batch_size=self.batch_size)
+        if len(texts) <= _FAST_ENCODE_SUBBATCH:
+            _, hits = self._engine.encode_and_retrieve(texts, k=k, batch_size=self.batch_size)
+            return hits
+        hits: list[list[str]] = []
+        for s in range(0, len(texts), _FAST_ENCODE_SUBBATCH):
+            q_enc, sub_hits = self._engine.encode_and_retrieve(
+                texts[s : s + _FAST_ENCODE_SUBBATCH], k=k, batch_size=self.batch_size
+            )
+            del q_enc
+            hits.extend(sub_hits)
         return hits
 
 
@@ -213,6 +225,7 @@ class FunderMatcher:
             root_dir=root, blocked_fundrefs=self.blocked_fundrefs,
             records_dir=self.records_dir, lookups_dir=lookups_dir,
         )
+        self.cand_gen.gen.blocked_fundrefs = self.blocked_fundrefs
 
         # Create the lexical multiprocessing pool before initializing CUDA models so Linux can fork CoW.
         try:
@@ -464,12 +477,20 @@ class FunderMatcher:
     def _run_dense_for_plan(self, plan: dict) -> list[list[str]]:
         uniq_q = plan["uniq_q"]
         if self.fast_engine is not None:
-            if uniq_q:
+            if not uniq_q:
+                query_enc, dense_hits = None, []
+            elif len(uniq_q) <= _FAST_ENCODE_SUBBATCH:
                 query_enc, dense_hits = self.fast_engine.encode_and_retrieve(
                     uniq_q, k=self.dense_k, batch_size=self.retriever_batch_size
                 )
             else:
                 query_enc, dense_hits = None, []
+                for s in range(0, len(uniq_q), _FAST_ENCODE_SUBBATCH):
+                    sub_enc, sub_hits = self.fast_engine.encode_and_retrieve(
+                        uniq_q[s : s + _FAST_ENCODE_SUBBATCH], k=self.dense_k, batch_size=self.retriever_batch_size
+                    )
+                    del sub_enc
+                    dense_hits.extend(sub_hits)
             plan["fast_query_enc"] = query_enc
             plan["fast_dense_hits"] = dense_hits
             return dense_hits
@@ -562,29 +583,43 @@ class FunderMatcher:
         if active_ukeys:
             if self.fast_engine is not None:
                 import torch
+                from funder_set_point.fast_features import parse_serialized_query
 
                 dense_uniq, fast_dense = plan.get("dense_top32_uniq"), plan.get("fast_dense_hits") or []
                 active_specs = []
                 for u_idx in active_ukeys:
                     item = sanitized_items[u_idx]
-                    mode_raw, q_text, qi = item[3], item[4], item[5]
-                    # Preformatted contextual strings normalize with mode="funder_string"; infer real mode from tags.
-                    eff_mode = None if (mode_raw == "funder_string" and not is_bare_mode1_query(q_text)) else mode_raw
+                    mode_raw, q_text, qi, q_canon = item[3], item[4], item[5], item[6]
+                    # Preformatted strings normalize with mode="funder_string"; infer real mode from tags (including nameless scheme/award).
+                    if mode_raw == "funder_string" and (not q_canon or not is_bare_mode1_query(q_text)):
+                        eff_mode = parse_serialized_query(q_text, mode=None).mode
+                    else:
+                        eff_mode = mode_raw
                     d32 = dense_uniq[u_idx] if dense_uniq is not None else (fast_dense[qi] if qi < len(fast_dense) else [])
                     active_specs.append((q_text, eff_mode, qi, tuple(d32), tuple(cands_uniq[u_idx])))
                 uniq_specs, spec_at = unique(active_specs)
-                qi_list = [s[2] for s in uniq_specs]
-                q_enc = plan.get("fast_query_enc")
-                if q_enc is not None and qi_list != list(range(len(plan["uniq_q"]))):
-                    q_enc = {
-                        k: v.index_select(0, torch.as_tensor(qi_list, dtype=torch.long, device=v.device))
-                        for k, v in q_enc.items()
-                    }
-                raw_fast = self.fast_engine.score_precomputed_pools(
-                    [s[0] for s in uniq_specs], [list(s[3]) for s in uniq_specs], [list(s[4]) for s in uniq_specs],
-                    [s[1] for s in uniq_specs], query_enc=q_enc, batch_size=batch_size, batch_tokens=batch_tokens,
-                    return_full_48=False, seed=self.seed,
-                )
+                q_enc_all = plan.get("fast_query_enc")
+                raw_fast = []
+                for s in range(0, len(uniq_specs), _FAST_ENCODE_SUBBATCH):
+                    sub_specs = uniq_specs[s : s + _FAST_ENCODE_SUBBATCH]
+                    sub_enc = None
+                    if q_enc_all is not None:
+                        sub_qi = [sp[2] for sp in sub_specs]
+                        if s == 0 and len(sub_specs) == len(uniq_specs) and sub_qi == list(range(len(plan["uniq_q"]))):
+                            sub_enc = q_enc_all
+                        else:
+                            sub_enc = {
+                                k: v.index_select(0, torch.as_tensor(sub_qi, dtype=torch.long, device=v.device))
+                                for k, v in q_enc_all.items()
+                            }
+                    raw_fast.extend(
+                        self.fast_engine.score_precomputed_pools(
+                            [sp[0] for sp in sub_specs], [list(sp[3]) for sp in sub_specs], [list(sp[4]) for sp in sub_specs],
+                            [sp[1] for sp in sub_specs], query_enc=sub_enc, batch_size=batch_size, batch_tokens=batch_tokens,
+                            return_full_48=False, seed=self.seed,
+                        )
+                    )
+                    del sub_enc
                 rounded = [
                     [(rid, round(float(p), 4)) for rid, p in zip(row["ror_ids"], row["probabilities"], strict=True)]
                     for row in raw_fast
@@ -612,15 +647,25 @@ class FunderMatcher:
         """Return `[(ror_id, p), ...]` (with `p` rounded to 4 decimals) for each input item."""
         if self.set_model is None:
             raise RuntimeError("FunderMatcher initialized with set_model=None cannot run match()")
-        norm_items = []
-        for idx, item in enumerate(inputs):
-            norm_items.extend(_normalize_item(item, idx, self.blocked_fundrefs))
-        if not norm_items:
-            return []
-        plan = self._build_candidate_plan(norm_items)
-        cands_uniq = self._run_plan_to_unique_candidates(plan)
-        pred_by_ukey = self._score_unique_candidates(plan, cands_uniq, batch_size, batch_tokens)
-        return [pred_by_ukey[i] for i in plan["key_at"]]
+        out: list[list[tuple[str, float]]] = []
+        it = iter(inputs)
+        idx = 0
+        while True:
+            block = list(itertools.islice(it, _MATCH_INPUT_CHUNK))
+            if not block:
+                break
+            norm_items = []
+            for item in block:
+                norm_items.extend(_normalize_item(item, idx, self.blocked_fundrefs))
+                idx += 1
+            if not norm_items:
+                continue
+            plan = self._build_candidate_plan(norm_items)
+            cands_uniq = self._run_plan_to_unique_candidates(plan)
+            pred_by_ukey = self._score_unique_candidates(plan, cands_uniq, batch_size, batch_tokens)
+            plan.pop("fast_query_enc", None)
+            out.extend(pred_by_ukey[i] for i in plan["key_at"])
+        return out
 
 
 Matcher = FunderMatcher
@@ -917,8 +962,8 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_fast_cache(a)
 
     is_fast = bool(a.fast or a.fast_model)
-    if a.mode == "answer" and is_fast:
-        ap.error("--fast is not supported with answer mode")
+    if a.mode in ("answer", "candidates") and is_fast:
+        ap.error(f"--fast is only supported with run mode (got {a.mode})")
     if not a.input:
         ap.error(f"{a.mode} needs --input")
     if not a.out:

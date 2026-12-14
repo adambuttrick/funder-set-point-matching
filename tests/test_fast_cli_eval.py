@@ -492,11 +492,15 @@ class TestFastCliEvalAndOps(unittest.TestCase):
                 self.assertEqual((cf.metadata() or {}).get("schema"), FAST_CACHE_SCHEMA)
                 self.assertEqual(cf.get_tensor("vec").dtype, torch.int8)
 
-            # Error guards: fast-cache requires --fast-cache; --fast rejected with answer mode.
+            # Error guards: fast-cache requires --fast-cache; --fast/--fast-model rejected with answer and candidates modes.
             with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 match.main(["fast-cache", "--records", str(env["ror_dir"]), "--fast-model", str(env["bundle_dir"])])
             with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 match.main(["answer", "--fast", "--input", str(tmp / "x.jsonl"), "--out", str(tmp / "y.jsonl")])
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                match.main(["candidates", "--fast", "--input", str(tmp / "x.jsonl"), "--out", str(tmp / "y.jsonl")])
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                match.main(["candidates", "--fast-model", str(env["bundle_dir"]), "--input", str(tmp / "x.jsonl"), "--out", str(tmp / "y.jsonl")])
 
             # Multi-chunk CLI match run --fast with cross-chunk --dedup-cache parity vs --dedup-cache 0.
             in_jsonl = tmp / "queries.jsonl"
@@ -718,16 +722,38 @@ class TestFastCliEvalAndOps(unittest.TestCase):
                 "--bootstrap", "20",
                 "--device", "cpu",
             ])
-            evaluate_scorecard.main([
-                "--root-dir", str(eval_root),
-                "--fast-model", str(env["bundle_dir"]),
-                "--fast-cache", str(fast_cache),
-                "--candidates-dir", str(cand_dir),
-                "--out-scorecard-json", str(fast_sc_path),
-                "--out-predictions-dir", str(fast_preds_dir),
-                "--bootstrap", "20",
-                "--device", "cpu",
-            ])
+            seen_seeds: list[int] = []
+            seen_gen_blocked: list[object] = []
+            orig_from_pre = fast_bundle.FunderFastEngine.from_pretrained
+            orig_score_pools = fast_bundle.FunderFastEngine.score_precomputed_pools
+
+            def _spy_from_pre(cls, *a, **kw):
+                eng = orig_from_pre.__func__(cls, *a, **kw)
+                seen_gen_blocked.append(getattr(eng.gen, "blocked_fundrefs", None))
+                return eng
+
+            def _spy_score_pools(self_eng, *a, **kw):
+                seen_seeds.append(kw.get("seed"))
+                return orig_score_pools(self_eng, *a, **kw)
+
+            with (
+                mock.patch.object(fast_bundle.FunderFastEngine, "from_pretrained", classmethod(_spy_from_pre)),
+                mock.patch.object(fast_bundle.FunderFastEngine, "score_precomputed_pools", _spy_score_pools),
+            ):
+                evaluate_scorecard.main([
+                    "--root-dir", str(eval_root),
+                    "--fast-model", str(env["bundle_dir"]),
+                    "--fast-cache", str(fast_cache),
+                    "--candidates-dir", str(cand_dir),
+                    "--out-scorecard-json", str(fast_sc_path),
+                    "--out-predictions-dir", str(fast_preds_dir),
+                    "--bootstrap", "20",
+                    "--seed", "4242",
+                    "--device", "cpu",
+                ])
+            self.assertEqual(len(seen_gen_blocked), 1)
+            self.assertIsNotNone(seen_gen_blocked[0])
+            self.assertTrue(seen_seeds and all(s == 4242 for s in seen_seeds))
 
             sc_fast = json.loads(fast_sc_path.read_text(encoding="utf-8"))
             self.assertIn("fast_router_telemetry", sc_fast)
@@ -901,12 +927,20 @@ class TestFastCliEvalAndOps(unittest.TestCase):
 
     def test_job_scripts_fast_wiring_benchmark_and_doc_prose(self) -> None:
         env = self.env
-        # 1. bash -n syntax and executable bits on match.sh and evaluate.sh.
-        for name in ("match.sh", "evaluate.sh"):
+        # 1. bash -n syntax and executable bits on fast_fit.sh, match.sh, evaluate.sh, and syntax on lib.sh.
+        for name in ("fast_fit.sh", "match.sh", "evaluate.sh"):
             script = JOBS_DIR / name
             self.assertTrue(os.access(script, os.X_OK), f"{name} is not executable")
             res = subprocess.run(["bash", "-n", str(script)], capture_output=True, text=True)
             self.assertEqual(res.returncode, 0, f"bash -n failed for {name}: {res.stderr}")
+        res_lib = subprocess.run(["bash", "-n", str(JOBS_DIR / "lib.sh")], capture_output=True, text=True)
+        self.assertEqual(res_lib.returncode, 0, f"bash -n failed for lib.sh: {res_lib.stderr}")
+        ff_text = (JOBS_DIR / "fast_fit.sh").read_text(encoding="utf-8")
+        self.assertIn("trap 'exit 143' TERM", ff_text)
+        self.assertIn("trap 'exit 130' INT", ff_text)
+        self.assertIn('rm -rf "$FAST_WORK"', ff_text)
+        self.assertIn("EXTRA_WORKS_JSONL", ff_text)
+        self.assertIn("pytest -q", (JOBS_DIR / "lib.sh").read_text(encoding="utf-8"))
 
         # 2. Validate match.sh (FAST=1 single-GPU and 2-GPU fast-cache prewarm) and evaluate.sh (FAST_MODEL_DIR)
         #    against the REAL Python argparse parsers!
@@ -1089,6 +1123,36 @@ raise SystemExit(f"Unexpected call: {{sys.argv}}")
             self.assertIn("--fast-model", ev_calls[1]["argv"])
             self.assertTrue((eval_out / "done.json").is_file())
 
+            # 2d. evaluate.sh supports HF Hub repo ID in FAST_MODEL_DIR and defaults FAST_CACHE to $WORK/fast_cache.safetensors.
+            invocations.unlink()
+            eval_out_hub = tmp / "ev_out_hub"
+            w_eval_hub = tmp / "w_eval_hub"
+            res_ev_hub = subprocess.run(
+                ["bash", str(JOBS_DIR / "evaluate.sh")],
+                env={
+                    **{k: v for k, v in os.environ.items() if k != "FAST_CACHE"},
+                    "CODE": str(ROOT_DIR),
+                    "DATASET_DIR": str(eval_ds),
+                    "STAGE_LOCAL": "0",
+                    "BUCKET_ROOT": str(bucket_root),
+                    "WORK": str(w_eval_hub),
+                    "PY": str(shim_py),
+                    "FAST_MODEL_DIR": "adambuttrick/funder-set-point-fast",
+                    "CANDIDATES_DIR": str(cands_dir),
+                    "MODEL_DIR": str(tmp / "nonexistent_full_model"),
+                    "EVAL_OUT": str(eval_out_hub),
+                },
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res_ev_hub.returncode, 0, res_ev_hub.stderr)
+            ev_hub_calls = [json.loads(line) for line in invocations.read_text(encoding="utf-8").splitlines() if line.strip()]
+            expected_cache = str(w_eval_hub / "fast_cache.safetensors")
+            for idx_call in (0, 1):
+                argv = ev_hub_calls[idx_call]["argv"]
+                self.assertEqual(argv[argv.index("--fast-model") + 1], "adambuttrick/funder-set-point-fast")
+                self.assertEqual(argv[argv.index("--fast-cache") + 1], expected_cache)
+
         # 3. jobs/benchmark_match.py --fast parser, CLI builder, measure_workload, and candidate equivalence!
         bench = _load_job_module("benchmark_match")
         b_args = bench.build_parser().parse_args([
@@ -1129,6 +1193,88 @@ raise SystemExit(f"Unexpected call: {{sys.argv}}")
 
         for rel in ("README.md", "docs/inference.md", "docs/jobs.md"):
             phm.validate_readme_prose((ROOT_DIR / rel).read_text(encoding="utf-8"), rel)
+        jobs_doc = (ROOT_DIR / "docs/jobs.md").read_text(encoding="utf-8")
+        self.assertIn("fast_fit.sh", jobs_doc)
+        self.assertIn("/fast/bundle", jobs_doc)
+        self.assertNotIn("/fast_fit/bundle", jobs_doc)
+
+    def test_fast_subbatching_and_nameless_scheme_mode_inference(self) -> None:
+        env = self.env
+        inputs = [
+            "National Science Foundation",
+            "Medical Research Council",
+            "National Cancer Institute",
+            "[TARGET] scheme: Horizon Program",
+            "Massachusetts Institute of Technology",
+            "Global Unseen Agency",
+        ]
+        with match.FunderMatcher(
+            records_dir=str(env["ror_dir"]),
+            lookups_dir=str(env["lookups_dir"]),
+            fast_model=str(env["bundle_dir"]),
+            device="cpu",
+            compile=False,
+        ) as m_fast:
+            self.assertEqual(m_fast.cand_gen.gen.blocked_fundrefs, m_fast.blocked_fundrefs)
+            seen_modes: list[list[str | None]] = []
+            orig_score = m_fast.fast_engine.score_precomputed_pools
+
+            def _spy_score(q_texts, d32, c48, modes, *a, **kw):
+                seen_modes.append(list(modes))
+                return orig_score(q_texts, d32, c48, modes, *a, **kw)
+
+            with mock.patch.object(m_fast.fast_engine, "score_precomputed_pools", side_effect=_spy_score):
+                baseline = m_fast.match(inputs, batch_size=4)
+            # Nameless preformatted `[TARGET] scheme: Horizon Program` must infer funder_and_award, not funder_string.
+            self.assertEqual(seen_modes[0][3], "funder_and_award")
+
+            # Force sub-batching in _run_dense_for_plan / _score_unique_candidates and chunking in match().
+            observed_q_enc: list[object] = []
+            orig_dense = m_fast._run_dense_for_plan
+
+            def _spy_dense(plan):
+                hits = orig_dense(plan)
+                observed_q_enc.append(plan.get("fast_query_enc"))
+                return hits
+
+            with (
+                mock.patch.object(match, "_FAST_ENCODE_SUBBATCH", 2),
+                mock.patch.object(match, "_MATCH_INPUT_CHUNK", 3),
+                mock.patch.object(m_fast, "_run_dense_for_plan", side_effect=_spy_dense),
+            ):
+                subbatched = m_fast.match(inputs, batch_size=4)
+
+            self.assertEqual(subbatched, baseline)
+            # Each 3-item chunk had 3 > 2 unique queries, so fast_query_enc was NOT materialized across the chunk!
+            self.assertEqual(observed_q_enc, [None, None])
+
+    def test_verify_packed_backward_on_frozen_set_model_restores_requires_grad(self) -> None:
+        env = self.env
+        bench = _load_job_module("benchmark_match")
+        sm = SetMatcher(str(env["set_dir"]), record_texts=env["card_texts"], device="cpu", compile=False)
+        for p in sm.model.parameters():
+            p.requires_grad_(False)
+        sm.packed = True
+
+        # Provide a real differentiable CPU forward_packed path through sm.model.enc + sm.model.head.
+        def _cpu_forward_packed(ids_t, cand_t, cnt_t, cu_t, _longest):
+            hs = sm.model.enc(input_ids=ids_t.unsqueeze(0), attention_mask=torch.ones_like(ids_t).unsqueeze(0)).last_hidden_state[0]
+            return sm.model.head(hs[cand_t]).squeeze(-1)
+
+        sm.model.forward_packed = _cpu_forward_packed
+        fake_matcher = types.SimpleNamespace(set_model=sm)
+        sample_items = [
+            ("[TARGET] name: National Science Foundation", ["https://ror.org/021nxhr62", "https://ror.org/040gcmg81"]),
+            ("[TARGET] name: Medical Research Council", ["https://ror.org/03x94j517", "https://ror.org/021nxhr62"]),
+        ]
+        res = bench.verify_packed_backward(fake_matcher, sample_items)
+        self.assertTrue(res["packed_backward_ok"], msg=res)
+        self.assertTrue(res["head_grad_finite"])
+        self.assertTrue(res["encoder_grads_finite"])
+        self.assertGreater(res["encoder_tensors_with_grad"], 0)
+        for p in sm.model.parameters():
+            self.assertFalse(p.requires_grad)
+            self.assertIsNone(p.grad)
 
 
 if __name__ == "__main__":

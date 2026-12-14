@@ -10,6 +10,7 @@
 #   UPSTREAM_STAGE2_DIR   Stage 2B dir holding stage2_oof/, stage2_audit/, stage2_final/ (default: $UPSTREAM_STAGE2_ROOT)
 #   FAST_OUT              Output bucket dir (default: $RUN_DIR/fast)
 #   STAGE2A_ROWS          Optional override path to Stage 2A pretrain JSONL(.GZ)
+#   EXTRA_WORKS_JSONL     Optional space-separated extra works JSONL(.GZ) files forwarded via --extra-works-jsonl
 #   NUM_FOLDS             Expected Stage 2B OOF fold count (default: 5)
 #   WORKERS               CPU worker count for pre-CUDA Stage 2A lexical backfill (default: min(cpus, 12))
 #   FORCE                 Set 1 to ignore prior checkpoints and retrain from scratch (default: 0)
@@ -116,6 +117,9 @@ cp "$SRC_PLATT_JSON" "$FAST_INPUTS/platt_params.json"
 FAST_WORK="$WORK/fast_work"
 FAST_STAGE="$WORK/fast_out"
 rm -rf "$FAST_STAGE"
+if [ "$FORCE" = 1 ]; then
+    rm -rf "$FAST_WORK"
+fi
 mkdir -p "$FAST_WORK" "$FAST_STAGE"
 
 if [ "$FORCE" != 1 ] && [ -d "$FAST_OUT/checkpoints" ]; then
@@ -150,6 +154,8 @@ _sync_checkpoints_on_exit() {
     fi
     return "$rc"
 }
+trap 'exit 143' TERM
+trap 'exit 130' INT
 trap _sync_checkpoints_on_exit EXIT
 
 stage2a_rows_args=()
@@ -158,6 +164,21 @@ if [ -n "${STAGE2A_ROWS:-}" ]; then
     LOCAL_S2A="$FAST_INPUTS/$(basename "$STAGE2A_ROWS")"
     cp "$STAGE2A_ROWS" "$LOCAL_S2A"
     stage2a_rows_args=(--stage2a-rows "$LOCAL_S2A")
+fi
+
+extra_works_args=()
+if [ -n "${EXTRA_WORKS_JSONL:-}" ]; then
+    read -r -a _extra_works_raw <<< "$EXTRA_WORKS_JSONL"
+    mkdir -p "$FAST_INPUTS/extra_works"
+    extra_works_args=(--extra-works-jsonl)
+    _ew_i=0
+    for _ew in "${_extra_works_raw[@]}"; do
+        need "$_ew"
+        _ew_dst="$FAST_INPUTS/extra_works/${_ew_i}_$(basename "$_ew")"
+        cp "$_ew" "$_ew_dst"
+        extra_works_args+=("$_ew_dst")
+        _ew_i=$((_ew_i + 1))
+    done
 fi
 
 force_args=()
@@ -174,6 +195,7 @@ log "== funder_set_point.fast_fit (workers=$WORKERS)"
 run "$PY" -m funder_set_point.fast_fit \
     --root-dir "$ROOT_DIR" \
     ${stage2a_rows_args[@]+"${stage2a_rows_args[@]}"} \
+    ${extra_works_args[@]+"${extra_works_args[@]}"} \
     --retriever-dir "$FAST_INPUTS/retriever" \
     --stage2a-teacher-model "$FAST_INPUTS/stage2a_model" \
     --fold0-set-model "$FAST_INPUTS/fold0_model" \
