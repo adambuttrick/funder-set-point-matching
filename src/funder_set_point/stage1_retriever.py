@@ -18,12 +18,14 @@ Strict anti-leakage contract:
 from __future__ import annotations
 
 import argparse
+import gc
 import gzip
 import json
 import multiprocessing as mp
 import os
 import random
 import sys
+import tempfile
 import time
 import unicodedata
 from collections import Counter, defaultdict
@@ -66,12 +68,116 @@ def _ensure_parent_dir(path: str) -> None:
         os.makedirs(parent, exist_ok=True)
 
 
+def _can_use_fork() -> bool:
+    """Return True when `fork` is available and safe (non-macOS and CUDA not yet initialized)."""
+    if sys.platform == "darwin" or "fork" not in mp.get_all_start_methods():
+        return False
+    torch_mod = sys.modules.get("torch")
+    if torch_mod is not None:
+        cuda = getattr(torch_mod, "cuda", None)
+        if cuda is not None and cuda.is_initialized():
+            return False
+    return True
+
+
+def _init_fork_cand_worker() -> None:
+    os.environ["OMP_NUM_THREADS"] = "1"
+    torch_mod = sys.modules.get("torch")
+    if torch_mod is not None:
+        try:
+            torch_mod.set_num_threads(1)
+        except Exception:
+            pass
+
+
+def _open_fork_pool(workers: int, worker_ctx: dict):
+    """Populate `_WORKER_CTX`, freeze GC pages for CoW sharing, and open a pre-CUDA fork pool."""
+    _WORKER_CTX.clear()
+    _WORKER_CTX.update(worker_ctx)
+    gc.collect()
+    froze_gc = hasattr(gc, "freeze")
+    if froze_gc:
+        gc.freeze()
+    try:
+        pool = mp.get_context("fork").Pool(
+            processes=workers,
+            initializer=_init_fork_cand_worker,
+        )
+    except BaseException:
+        _WORKER_CTX.clear()
+        if froze_gc:
+            gc.unfreeze()
+        raise
+    return pool, froze_gc
+
+
+def _close_pool(pool, *, had_error: bool, clear_ctx: bool = False, froze_gc: bool = False) -> None:
+    try:
+        if pool is not None:
+            if had_error:
+                pool.terminate()
+            else:
+                pool.close()
+            pool.join()
+    finally:
+        if clear_ctx:
+            _WORKER_CTX.clear()
+        if froze_gc:
+            gc.unfreeze()
+
+
 def _atomic_write_json(path: str, payload: dict) -> None:
     _ensure_parent_dir(path)
-    tmp = f"{path}.tmp.{os.getpid()}"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(payload, f, indent=2, ensure_ascii=False)
-    os.replace(tmp, path)
+    parent = os.path.dirname(os.path.abspath(path))
+    tmp = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=parent,
+            prefix=f".{os.path.basename(path)}.",
+            suffix=".tmp",
+            delete=False,
+        ) as f:
+            tmp = f.name
+            json.dump(payload, f, indent=2, ensure_ascii=False)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+        tmp = None
+    finally:
+        if tmp is not None:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+
+
+def _atomic_torch_save(payload: object, vec_path: str) -> None:
+    import torch
+
+    _ensure_parent_dir(vec_path)
+    vec_dir = os.path.dirname(os.path.abspath(vec_path))
+    tmp_vec = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            dir=vec_dir,
+            prefix=".ror_vectors.",
+            suffix=".tmp",
+            delete=False,
+        ) as tmp_f:
+            tmp_vec = tmp_f.name
+            torch.save(payload, tmp_f)
+            tmp_f.flush()
+            os.fsync(tmp_f.fileno())
+        os.replace(tmp_vec, vec_path)
+        tmp_vec = None
+    finally:
+        if tmp_vec is not None:
+            try:
+                os.unlink(tmp_vec)
+            except OSError:
+                pass
 
 
 def _stats_path_for_rows(out_train_rows: str) -> str:
@@ -335,7 +441,13 @@ def run_mine(args: argparse.Namespace) -> dict:
     }
 
     _ensure_parent_dir(args.out_train_rows)
-    tmp_out = f"{args.out_train_rows}.tmp.{os.getpid()}"
+    out_dir = os.path.dirname(os.path.abspath(args.out_train_rows))
+    fd, tmp_out = tempfile.mkstemp(
+        dir=out_dir,
+        prefix=f".{os.path.basename(args.out_train_rows)}.",
+        suffix=".tmp",
+    )
+    os.close(fd)
 
     def consume_result(res: dict, out_gz) -> None:
         stats["total_mode_pairs_checked"] += res["mode_pairs_checked"]
@@ -361,38 +473,49 @@ def run_mine(args: argparse.Namespace) -> dict:
             stats["neg_count_min"] = nc if stats["neg_count_min"] is None else min(stats["neg_count_min"], nc)
             stats["neg_count_max"] = max(stats["neg_count_max"], nc)
 
-    with gzip.open(tmp_out, "wt", encoding="utf-8") as out_gz:
-        if args.workers and args.workers > 1:
-            can_fork = sys.platform != "darwin" and "fork" in mp.get_all_start_methods()
-            if can_fork:
-                _WORKER_CTX["cand_gen"] = cand_gen
-                _WORKER_CTX["works_by_id"] = works_by_id
-                ctx = mp.get_context("fork")
-                try:
-                    with ctx.Pool(processes=args.workers) as pool:
+    try:
+        with gzip.open(tmp_out, "wt", encoding="utf-8") as out_gz:
+            if args.workers and args.workers > 1:
+                if _can_use_fork():
+                    fork_pool, froze_gc = _open_fork_pool(
+                        args.workers,
+                        {"cand_gen": cand_gen, "works_by_id": works_by_id},
+                    )
+                    had_error = False
+                    try:
                         tasks = ((e, args.negatives_per_row) for e in focal_entries)
-                        for idx, res in enumerate(pool.imap(_mine_fork_task, tasks, chunksize=128), 1):
+                        for idx, res in enumerate(fork_pool.imap(_mine_fork_task, tasks, chunksize=128), 1):
                             consume_result(res, out_gz)
                             if idx % 10000 == 0:
                                 _log(f"[mine] Processed {idx:,}/{len(focal_entries):,} assertions...")
-                finally:
-                    _WORKER_CTX.clear()
+                    except BaseException:
+                        had_error = True
+                        raise
+                    finally:
+                        _close_pool(fork_pool, had_error=had_error, clear_ctx=True, froze_gc=froze_gc)
+                else:
+                    ctx = mp.get_context("spawn")
+                    with ctx.Pool(processes=args.workers, initializer=_init_mine_worker, initargs=(args.root_dir,)) as pool:
+                        tasks = ((e, works_by_id[e["record_id"]], args.negatives_per_row) for e in focal_entries)
+                        for idx, res in enumerate(pool.imap(_mine_worker_task, tasks, chunksize=64), 1):
+                            consume_result(res, out_gz)
+                            if idx % 10000 == 0:
+                                _log(f"[mine] Processed {idx:,}/{len(focal_entries):,} assertions...")
             else:
-                ctx = mp.get_context("spawn")
-                with ctx.Pool(processes=args.workers, initializer=_init_mine_worker, initargs=(args.root_dir,)) as pool:
-                    tasks = ((e, works_by_id[e["record_id"]], args.negatives_per_row) for e in focal_entries)
-                    for idx, res in enumerate(pool.imap(_mine_worker_task, tasks, chunksize=64), 1):
-                        consume_result(res, out_gz)
-                        if idx % 10000 == 0:
-                            _log(f"[mine] Processed {idx:,}/{len(focal_entries):,} assertions...")
-        else:
-            for idx, entry in enumerate(focal_entries, 1):
-                res = _mine_one_entry(entry, works_by_id[entry["record_id"]], cand_gen, args.negatives_per_row)
-                consume_result(res, out_gz)
-                if idx % 10000 == 0:
-                    _log(f"[mine] Processed {idx:,}/{len(focal_entries):,} assertions...")
+                for idx, entry in enumerate(focal_entries, 1):
+                    res = _mine_one_entry(entry, works_by_id[entry["record_id"]], cand_gen, args.negatives_per_row)
+                    consume_result(res, out_gz)
+                    if idx % 10000 == 0:
+                        _log(f"[mine] Processed {idx:,}/{len(focal_entries):,} assertions...")
 
-    os.replace(tmp_out, args.out_train_rows)
+        os.replace(tmp_out, args.out_train_rows)
+        tmp_out = None
+    finally:
+        if tmp_out is not None:
+            try:
+                os.unlink(tmp_out)
+            except OSError:
+                pass
 
     tot_w = sum(stats["weight_sum_by_split_origin"].values())
     summary = {
@@ -802,16 +925,14 @@ def run_train(args: argparse.Namespace) -> dict:
         )
         vectors_fp16_cpu = vectors.to(torch.float16).cpu()
         vectors_path = os.path.join(args.out_dir, "ror_vectors.pt")
-        tmp_vec = f"{vectors_path}.tmp.{os.getpid()}"
-        torch.save(
+        _atomic_torch_save(
             {
                 "ror_ids": ror_ids,
                 "vectors": vectors_fp16_cpu,
                 "config": retriever_config,
             },
-            tmp_vec,
+            vectors_path,
         )
-        os.replace(tmp_vec, vectors_path)
         encode_seconds = round(time.time() - t_enc, 2)
         _log(
             f"[train] Wrote {vectors_path} shape={tuple(vectors_fp16_cpu.shape)} dtype={vectors_fp16_cpu.dtype} in {encode_seconds}s",
@@ -1006,16 +1127,23 @@ def _evaluate_query_records(
     return out
 
 
-def _init_cand_worker(root_dir: str, compute_lex: bool) -> None:
+def _init_cand_worker(root_dir: str, compute_lex: bool = False) -> None:
     blocked = load_all_blocked_fundref_ids(root_dir)
     _WORKER_CTX["cand_gen"] = ModeIsolatedCandidateGenerator(root_dir, blocked_fundrefs=blocked)
     _WORKER_CTX["compute_lex"] = compute_lex
 
 
-def _cand_worker_task(item: tuple[dict, int, str, list[str], int, int, int]) -> tuple[list[str], list[str], str]:
-    work, focal_idx, mode, dense_64, dense_k, cap, seed = item
-    cg: ModeIsolatedCandidateGenerator = _WORKER_CTX["cand_gen"]
-    compute_lex = _WORKER_CTX["compute_lex"]
+def _cand_one(
+    cg: ModeIsolatedCandidateGenerator,
+    work: dict,
+    focal_idx: int,
+    mode: str,
+    dense_64: list[str],
+    dense_k: int,
+    cap: int,
+    seed: int,
+    compute_lex: bool,
+) -> tuple[list[str], list[str], str]:
     san = sanitize_record_for_mode(work, focal_idx, mode, cg.blocked_fundrefs)
     lex_48 = (
         cg.generate_lexical_and_heuristic_candidates(work, focal_idx, mode, cap=cap, sanitized=san)
@@ -1037,71 +1165,77 @@ def _cand_worker_task(item: tuple[dict, int, str, list[str], int, int, int]) -> 
     return lex_48, merged_48, pool_hash
 
 
-def _cand_fork_task(item: tuple[str, int, str, list[str], int, int, int, bool]) -> tuple[list[str], list[str], str]:
-    rec_id, focal_idx, mode, dense_64, dense_k, cap, seed, compute_lex = item
-    work = _WORKER_CTX["works_by_id"][rec_id]
-    cg: ModeIsolatedCandidateGenerator = _WORKER_CTX["cand_gen"]
-    san = sanitize_record_for_mode(work, focal_idx, mode, cg.blocked_fundrefs)
-    lex_48 = (
-        cg.generate_lexical_and_heuristic_candidates(work, focal_idx, mode, cap=cap, sanitized=san)
-        if compute_lex
-        else []
-    )
-    merged_48, pool_hash = cg.merge_and_shuffle_candidates(
-        work,
-        focal_idx,
-        mode,
-        dense_ror_ids=dense_64,
-        dense_k=dense_k,
-        cap=cap,
-        seed=seed,
-        shuffle=True,
-        sanitized=san,
-        lex_ror_ids=lex_48 if compute_lex else None,
-    )
-    return lex_48, merged_48, pool_hash
+def _cand_worker_task(item: tuple) -> tuple[list[str], list[str], str]:
+    if len(item) == 8:
+        work, focal_idx, mode, dense_64, dense_k, cap, seed, compute_lex = item
+    else:
+        work, focal_idx, mode, dense_64, dense_k, cap, seed = item
+        compute_lex = _WORKER_CTX["compute_lex"]
+    return _cand_one(_WORKER_CTX["cand_gen"], work, focal_idx, mode, dense_64, dense_k, cap, seed, compute_lex)
+
+
+def _cand_fork_task(
+    item: tuple[str | dict, int, str, list[str], int, int, int, bool],
+) -> tuple[list[str], list[str], str]:
+    work_or_id, focal_idx, mode, dense_64, dense_k, cap, seed, compute_lex = item
+    work = work_or_id if isinstance(work_or_id, dict) else _WORKER_CTX["works_by_id"][work_or_id]
+    return _cand_one(_WORKER_CTX["cand_gen"], work, focal_idx, mode, dense_64, dense_k, cap, seed, compute_lex)
 
 
 def _write_cached_candidates(rows: list[dict], out_path: str, cache_format: str) -> None:
     _ensure_parent_dir(out_path)
-    tmp_path = f"{out_path}.tmp.{os.getpid()}"
-    if cache_format == "parquet":
-        import pyarrow as pa
-        import pyarrow.parquet as pq
+    out_dir = os.path.dirname(os.path.abspath(out_path))
+    fd, tmp_path = tempfile.mkstemp(
+        dir=out_dir,
+        prefix=f".{os.path.basename(out_path)}.",
+        suffix=".tmp",
+    )
+    os.close(fd)
+    try:
+        if cache_format == "parquet":
+            import pyarrow as pa
+            import pyarrow.parquet as pq
 
-        schema = pa.schema(
-            [
-                ("record_id", pa.string()),
-                ("assertion_idx", pa.int32()),
-                ("mode", pa.string()),
-                ("query_text", pa.string()),
-                ("dense_top32", pa.list_(pa.string())),
-                ("dense_top64", pa.list_(pa.string())),
-                ("merged_cands_48", pa.list_(pa.string())),
-                ("pool_hash", pa.string()),
-                ("gold_ror_ids", pa.list_(pa.string())),
-                ("sample_weight", pa.float64()),
-                ("split_origin", pa.string()),
-                ("discrete_split", pa.string()),
-                ("label_status", pa.string()),
-                ("seq_no", pa.int64()),
-                ("num_occurrences", pa.int64()),
-            ]
-        )
-        writer = pq.ParquetWriter(tmp_path, schema, compression="zstd")
-        try:
-            chunk_size = 8192
-            for start in range(0, len(rows), chunk_size):
-                chunk = rows[start : start + chunk_size]
-                table = pa.Table.from_pylist(chunk, schema=schema)
-                writer.write_table(table)
-        finally:
-            writer.close()
-    else:
-        with gzip.open(tmp_path, "wt", encoding="utf-8") as gz:
-            for row in rows:
-                gz.write(json.dumps(row, ensure_ascii=False) + "\n")
-    os.replace(tmp_path, out_path)
+            schema = pa.schema(
+                [
+                    ("record_id", pa.string()),
+                    ("assertion_idx", pa.int32()),
+                    ("mode", pa.string()),
+                    ("query_text", pa.string()),
+                    ("dense_top32", pa.list_(pa.string())),
+                    ("dense_top64", pa.list_(pa.string())),
+                    ("merged_cands_48", pa.list_(pa.string())),
+                    ("pool_hash", pa.string()),
+                    ("gold_ror_ids", pa.list_(pa.string())),
+                    ("sample_weight", pa.float64()),
+                    ("split_origin", pa.string()),
+                    ("discrete_split", pa.string()),
+                    ("label_status", pa.string()),
+                    ("seq_no", pa.int64()),
+                    ("num_occurrences", pa.int64()),
+                ]
+            )
+            writer = pq.ParquetWriter(tmp_path, schema, compression="zstd")
+            try:
+                chunk_size = 8192
+                for start in range(0, len(rows), chunk_size):
+                    chunk = rows[start : start + chunk_size]
+                    table = pa.Table.from_pylist(chunk, schema=schema)
+                    writer.write_table(table)
+            finally:
+                writer.close()
+        else:
+            with gzip.open(tmp_path, "wt", encoding="utf-8") as gz:
+                for row in rows:
+                    gz.write(json.dumps(row, ensure_ascii=False) + "\n")
+        os.replace(tmp_path, out_path)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
 
 
 def _dense_search_unique_queries(
@@ -1221,210 +1355,195 @@ def _prepare_split_queries(
 
 def run_eval_and_cache(args: argparse.Namespace) -> dict:
     """Evaluate dense, lexical/heuristic, and merged Stage-1 recall and cache candidate pools."""
-    import torch
-    from transformers import AutoModel, AutoTokenizer
-
     os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
     t0 = time.time()
-    dev = torch.device(args.device or ("cuda" if torch.cuda.is_available() else "cpu"))
-
-    cfg_path = os.path.join(args.model_dir, "retriever_config.json")
-    query_max_tokens = args.query_max_tokens
-    if os.path.exists(cfg_path) and query_max_tokens is None:
-        with open(cfg_path, encoding="utf-8") as f:
-            query_max_tokens = json.load(f).get("query_max_tokens", 384)
-    query_max_tokens = query_max_tokens or 384
-
-    _log(f"[eval_and_cache] Loading model from {args.model_dir} on {dev}")
-    tok = AutoTokenizer.from_pretrained(args.model_dir)
-    model = AutoModel.from_pretrained(args.model_dir)
-    model = (model.half() if dev.type == "cuda" else model.float()).to(dev).eval()
-
-    vec_blob = torch.load(args.vectors_path, map_location="cpu")
-    vec_ror_ids: list[str] = vec_blob["ror_ids"]
-    vectors = vec_blob["vectors"].to(dev, dtype=torch.float16 if dev.type == "cuda" else torch.float32)
-    _log(f"[eval_and_cache] Loaded ROR vectors shape={tuple(vectors.shape)} dtype={vectors.dtype}")
 
     blocked = load_all_blocked_fundref_ids(args.root_dir)
     cand_gen = ModeIsolatedCandidateGenerator(args.root_dir, blocked_fundrefs=blocked)
 
-    unseen_path = os.path.join(args.root_dir, "data", "splits", "unseen_ror_ids.json")
-    with open(unseen_path, encoding="utf-8") as f:
-        unseen_json = json.load(f)
-    sealed_unseen_2886 = set(unseen_json["active_unseen_rors"])
+    workers = int(getattr(args, "workers", 1) or 1)
+    fork_pool = None
+    spawn_pool = None
+    froze_gc = False
+    if workers > 1 and _can_use_fork():
+        fork_pool, froze_gc = _open_fork_pool(workers, {"cand_gen": cand_gen})
 
-    os.makedirs(args.out_candidates_dir, exist_ok=True)
-    eval_splits = ("val", "test", "unseen_organizations", "benchmark_v2_16_aligned")
-    all_splits = ("val", "test", "unseen_organizations", "benchmark_v2_16_aligned", "train")
+    had_error = False
+    try:
+        import torch
+        from transformers import AutoModel, AutoTokenizer
 
-    eval_report = {
-        "metadata": {
-            "model_dir": args.model_dir,
-            "vectors_path": args.vectors_path,
-            "top_k_dense": args.top_k_dense,
-            "dense_k": args.dense_k,
-            "cap": args.cap,
-            "seed": args.seed,
-            "query_max_tokens": query_max_tokens,
-            "sealed_unseen_2886_count": len(sealed_unseen_2886),
-            "cache_format": args.cache_format,
-        },
-        "splits": {},
-        "cached_files": {},
-    }
+        dev = torch.device(args.device or ("cuda" if torch.cuda.is_available() else "cpu"))
 
-    ext = "parquet" if args.cache_format == "parquet" else "jsonl.gz"
+        cfg_path = os.path.join(args.model_dir, "retriever_config.json")
+        query_max_tokens = args.query_max_tokens
+        if os.path.exists(cfg_path) and query_max_tokens is None:
+            with open(cfg_path, encoding="utf-8") as f:
+                query_max_tokens = json.load(f).get("query_max_tokens", 384)
+        query_max_tokens = query_max_tokens or 384
 
-    for split_name in all_splits:
-        t_split = time.time()
-        is_eval_split = split_name in eval_splits
-        works_by_id, items = _prepare_split_queries(split_name, args.root_dir, cand_gen, limit=args.limit)
-        unique_q = list(dict.fromkeys(it["query_text"] for it in items))
-        _log(f"[eval_and_cache] {split_name}: {len(items):,} mode-queries ({len(unique_q):,} unique)...")
+        _log(f"[eval_and_cache] Loading model from {args.model_dir} on {dev}")
+        tok = AutoTokenizer.from_pretrained(args.model_dir)
+        model = AutoModel.from_pretrained(args.model_dir)
+        model = (model.half() if dev.type == "cuda" else model.float()).to(dev).eval()
 
-        dense_map = _dense_search_unique_queries(
-            unique_q,
-            model,
-            tok,
-            vectors,
-            vec_ror_ids,
-            query_max_tokens=query_max_tokens,
-            batch_size=args.batch_size,
-            top_k_dense=args.top_k_dense,
-            device=dev,
-        )
+        vec_blob = torch.load(args.vectors_path, map_location="cpu")
+        vec_ror_ids: list[str] = vec_blob["ror_ids"]
+        vectors = vec_blob["vectors"].to(dev, dtype=torch.float16 if dev.type == "cuda" else torch.float32)
+        _log(f"[eval_and_cache] Loaded ROR vectors shape={tuple(vectors.shape)} dtype={vectors.dtype}")
 
-        if args.workers and args.workers > 1:
-            can_fork = sys.platform != "darwin" and "fork" in mp.get_all_start_methods()
-            if can_fork:
-                _WORKER_CTX["cand_gen"] = cand_gen
-                _WORKER_CTX["works_by_id"] = works_by_id
-                ctx = mp.get_context("fork")
-                try:
-                    with ctx.Pool(processes=args.workers) as pool:
-                        tasks = (
-                            (
-                                it["record_id"],
-                                it["assertion_idx"],
-                                it["mode"],
-                                dense_map[it["query_text"]],
-                                args.dense_k,
-                                args.cap,
-                                args.seed,
-                                is_eval_split,
-                            )
-                            for it in items
-                        )
-                        cand_results = list(pool.imap(_cand_fork_task, tasks, chunksize=256))
-                finally:
-                    _WORKER_CTX.clear()
-            else:
-                ctx = mp.get_context("spawn")
-                with ctx.Pool(
-                    processes=args.workers,
-                    initializer=_init_cand_worker,
-                    initargs=(args.root_dir, is_eval_split),
-                ) as pool:
-                    tasks = (
-                        (
-                            works_by_id[it["record_id"]],
-                            it["assertion_idx"],
-                            it["mode"],
-                            dense_map[it["query_text"]],
-                            args.dense_k,
-                            args.cap,
-                            args.seed,
-                        )
-                        for it in items
-                    )
-                    cand_results = list(pool.imap(_cand_worker_task, tasks, chunksize=128))
-        else:
-            cand_results = []
-            for it in items:
-                work = works_by_id[it["record_id"]]
-                d64 = dense_map[it["query_text"]]
-                san = sanitize_record_for_mode(work, it["assertion_idx"], it["mode"], cand_gen.blocked_fundrefs)
-                lex_48 = (
-                    cand_gen.generate_lexical_and_heuristic_candidates(
-                        work, it["assertion_idx"], it["mode"], cap=args.cap, sanitized=san
-                    )
-                    if is_eval_split
-                    else []
-                )
-                merged_48, pool_hash = cand_gen.merge_and_shuffle_candidates(
-                    work,
-                    it["assertion_idx"],
-                    it["mode"],
-                    dense_ror_ids=d64,
-                    dense_k=args.dense_k,
-                    cap=args.cap,
-                    seed=args.seed,
-                    shuffle=True,
-                    sanitized=san,
-                    lex_ror_ids=lex_48 if is_eval_split else None,
-                )
-                cand_results.append((lex_48, merged_48, pool_hash))
+        unseen_path = os.path.join(args.root_dir, "data", "splits", "unseen_ror_ids.json")
+        with open(unseen_path, encoding="utf-8") as f:
+            unseen_json = json.load(f)
+        sealed_unseen_2886 = set(unseen_json["active_unseen_rors"])
 
-        cache_rows: list[dict] = []
-        for it, (lex_48, merged_48, pool_hash) in zip(items, cand_results):
-            d64 = dense_map[it["query_text"]]
-            it["dense_top32"] = d64[: args.dense_k]
-            it["dense_top64"] = d64
-            it["lex_cands_48"] = lex_48
-            it["merged_cands_48"] = merged_48
-            it["pool_hash"] = pool_hash
-            cache_rows.append(
-                {
-                    "record_id": it["record_id"],
-                    "assertion_idx": it["assertion_idx"],
-                    "mode": it["mode"],
-                    "query_text": it["query_text"],
-                    "dense_top32": it["dense_top32"],
-                    "dense_top64": d64,
-                    "merged_cands_48": merged_48,
-                    "pool_hash": pool_hash,
-                    "gold_ror_ids": it["gold_ror_ids"],
-                    "sample_weight": it["sample_weight"],
-                    "split_origin": it["split_origin"],
-                    "discrete_split": it["discrete_split"],
-                    "label_status": it["label_status"],
-                    "seq_no": it["seq_no"],
-                    "num_occurrences": it["num_occurrences"],
-                }
-            )
+        os.makedirs(args.out_candidates_dir, exist_ok=True)
+        eval_splits = ("val", "test", "unseen_organizations", "benchmark_v2_16_aligned")
+        all_splits = ("val", "test", "unseen_organizations", "benchmark_v2_16_aligned", "train")
 
-        out_cache_path = os.path.join(args.out_candidates_dir, f"{split_name}_candidates.{ext}")
-        _write_cached_candidates(cache_rows, out_cache_path, args.cache_format)
-        eval_report["cached_files"][split_name] = {
-            "path": out_cache_path,
-            "rows": len(cache_rows),
+        eval_report = {
+            "metadata": {
+                "model_dir": args.model_dir,
+                "vectors_path": args.vectors_path,
+                "top_k_dense": args.top_k_dense,
+                "dense_k": args.dense_k,
+                "cap": args.cap,
+                "seed": args.seed,
+                "query_max_tokens": query_max_tokens,
+                "sealed_unseen_2886_count": len(sealed_unseen_2886),
+                "cache_format": args.cache_format,
+            },
+            "splits": {},
+            "cached_files": {},
         }
 
-        if is_eval_split:
-            unseen_arg = sealed_unseen_2886 if split_name == "unseen_organizations" else None
-            if split_name == "benchmark_v2_16_aligned":
-                split_eval = {
-                    "mode": "funder_string",
-                    "unweighted": _evaluate_query_records(items, cand_gen.ror_by_id, weighted=False),
-                    "occurrence_weighted": _evaluate_query_records(items, cand_gen.ror_by_id, weighted=True),
-                }
-            else:
-                by_mode = {}
-                for mode in MODES:
-                    m_items = [it for it in items if it["mode"] == mode]
-                    if m_items:
-                        by_mode[mode] = _evaluate_query_records(
-                            m_items, cand_gen.ror_by_id, weighted=False, unseen_set=unseen_arg
-                        )
-                split_eval = {
-                    "overall_across_modes": _evaluate_query_records(
-                        items, cand_gen.ror_by_id, weighted=False, unseen_set=unseen_arg
-                    ),
-                    "by_mode": by_mode,
-                }
-            eval_report["splits"][split_name] = split_eval
+        ext = "parquet" if args.cache_format == "parquet" else "jsonl.gz"
 
-        _log(f"[eval_and_cache] Finished {split_name} in {round(time.time() - t_split, 2)}s -> {out_cache_path}")
+        for split_name in all_splits:
+            t_split = time.time()
+            is_eval_split = split_name in eval_splits
+            works_by_id, items = _prepare_split_queries(split_name, args.root_dir, cand_gen, limit=args.limit)
+            unique_q = list(dict.fromkeys(it["query_text"] for it in items))
+            _log(f"[eval_and_cache] {split_name}: {len(items):,} mode-queries ({len(unique_q):,} unique)...")
+
+            dense_map = _dense_search_unique_queries(
+                unique_q,
+                model,
+                tok,
+                vectors,
+                vec_ror_ids,
+                query_max_tokens=query_max_tokens,
+                batch_size=args.batch_size,
+                top_k_dense=args.top_k_dense,
+                device=dev,
+            )
+
+            if workers > 1 and items:
+                tasks = (
+                    (
+                        works_by_id[it["record_id"]],
+                        it["assertion_idx"],
+                        it["mode"],
+                        dense_map[it["query_text"]],
+                        args.dense_k,
+                        args.cap,
+                        args.seed,
+                        is_eval_split,
+                    )
+                    for it in items
+                )
+                if fork_pool is not None:
+                    cand_results = list(fork_pool.imap(_cand_fork_task, tasks, chunksize=256))
+                else:
+                    if spawn_pool is None:
+                        spawn_pool = mp.get_context("spawn").Pool(
+                            processes=workers,
+                            initializer=_init_cand_worker,
+                            initargs=(args.root_dir, False),
+                        )
+                    cand_results = list(spawn_pool.imap(_cand_worker_task, tasks, chunksize=128))
+            else:
+                cand_results = [
+                    _cand_one(
+                        cand_gen,
+                        works_by_id[it["record_id"]],
+                        it["assertion_idx"],
+                        it["mode"],
+                        dense_map[it["query_text"]],
+                        args.dense_k,
+                        args.cap,
+                        args.seed,
+                        is_eval_split,
+                    )
+                    for it in items
+                ]
+
+            cache_rows: list[dict] = []
+            for it, (lex_48, merged_48, pool_hash) in zip(items, cand_results):
+                d64 = dense_map[it["query_text"]]
+                it["dense_top32"] = d64[: args.dense_k]
+                it["dense_top64"] = d64
+                it["lex_cands_48"] = lex_48
+                it["merged_cands_48"] = merged_48
+                it["pool_hash"] = pool_hash
+                cache_rows.append(
+                    {
+                        "record_id": it["record_id"],
+                        "assertion_idx": it["assertion_idx"],
+                        "mode": it["mode"],
+                        "query_text": it["query_text"],
+                        "dense_top32": it["dense_top32"],
+                        "dense_top64": d64,
+                        "merged_cands_48": merged_48,
+                        "pool_hash": pool_hash,
+                        "gold_ror_ids": it["gold_ror_ids"],
+                        "sample_weight": it["sample_weight"],
+                        "split_origin": it["split_origin"],
+                        "discrete_split": it["discrete_split"],
+                        "label_status": it["label_status"],
+                        "seq_no": it["seq_no"],
+                        "num_occurrences": it["num_occurrences"],
+                    }
+                )
+
+            out_cache_path = os.path.join(args.out_candidates_dir, f"{split_name}_candidates.{ext}")
+            _write_cached_candidates(cache_rows, out_cache_path, args.cache_format)
+            eval_report["cached_files"][split_name] = {
+                "path": out_cache_path,
+                "rows": len(cache_rows),
+            }
+
+            if is_eval_split:
+                unseen_arg = sealed_unseen_2886 if split_name == "unseen_organizations" else None
+                if split_name == "benchmark_v2_16_aligned":
+                    split_eval = {
+                        "mode": "funder_string",
+                        "unweighted": _evaluate_query_records(items, cand_gen.ror_by_id, weighted=False),
+                        "occurrence_weighted": _evaluate_query_records(items, cand_gen.ror_by_id, weighted=True),
+                    }
+                else:
+                    by_mode = {}
+                    for mode in MODES:
+                        m_items = [it for it in items if it["mode"] == mode]
+                        if m_items:
+                            by_mode[mode] = _evaluate_query_records(
+                                m_items, cand_gen.ror_by_id, weighted=False, unseen_set=unseen_arg
+                            )
+                    split_eval = {
+                        "overall_across_modes": _evaluate_query_records(
+                            items, cand_gen.ror_by_id, weighted=False, unseen_set=unseen_arg
+                        ),
+                        "by_mode": by_mode,
+                    }
+                eval_report["splits"][split_name] = split_eval
+
+            _log(f"[eval_and_cache] Finished {split_name} in {round(time.time() - t_split, 2)}s -> {out_cache_path}")
+    except BaseException:
+        had_error = True
+        raise
+    finally:
+        _close_pool(fork_pool, had_error=had_error, clear_ctx=fork_pool is not None, froze_gc=froze_gc)
+        _close_pool(spawn_pool, had_error=had_error)
 
     eval_report["metadata"]["elapsed_seconds"] = round(time.time() - t0, 2)
     _atomic_write_json(args.out_eval_json, eval_report)
@@ -1643,6 +1762,7 @@ def _extra_cand_one(
         cap=cap,
         seed=seed,
         shuffle=False,
+        query_text=query_text,
     )
     merged_48 = _force_include_hard_negs_and_shuffle(
         merged_unshuffled=merged_unshuffled,
@@ -1711,102 +1831,109 @@ def run_cache_extra_works(args: argparse.Namespace, dense_search_fn=None) -> dic
     unique_q = list(dict.fromkeys(it["query_text"] for it in items))
     _log(f"[cache_extra_works] {len(items):,} mode-queries ({len(unique_q):,} unique) from {args.extra_works_jsonl}")
 
-    if dense_search_fn is not None:
-        dense_map = dense_search_fn(
-            unique_q,
-            args.model_dir,
-            args.vectors_path,
-            top_k_dense=args.top_k_dense,
-            batch_size=args.batch_size,
-            device=args.device,
-        )
-    else:
-        import torch
-        from transformers import AutoModel, AutoTokenizer
-
-        dev = torch.device(args.device or ("cuda" if torch.cuda.is_available() else "cpu"))
-        cfg_path = os.path.join(args.model_dir, "retriever_config.json")
-        query_max_tokens = getattr(args, "query_max_tokens", None)
-        if os.path.exists(cfg_path) and query_max_tokens is None:
-            with open(cfg_path, encoding="utf-8") as f:
-                query_max_tokens = json.load(f).get("query_max_tokens", 384)
-        query_max_tokens = query_max_tokens or 384
-
-        tok = AutoTokenizer.from_pretrained(args.model_dir)
-        model = AutoModel.from_pretrained(args.model_dir)
-        model = (model.half() if dev.type == "cuda" else model.float()).to(dev).eval()
-        vec_blob = torch.load(args.vectors_path, map_location="cpu")
-        vec_ror_ids: list[str] = vec_blob["ror_ids"]
-        vectors = vec_blob["vectors"].to(dev, dtype=torch.float16 if dev.type == "cuda" else torch.float32)
-
-        dense_map = _dense_search_unique_queries(
-            unique_q,
-            model,
-            tok,
-            vectors,
-            vec_ror_ids,
-            query_max_tokens=query_max_tokens,
-            batch_size=args.batch_size,
-            top_k_dense=args.top_k_dense,
-            device=dev,
-        )
-
     workers = int(getattr(args, "workers", 1) or 1)
-    if workers > 1 and items:
-        can_fork = sys.platform != "darwin" and "fork" in mp.get_all_start_methods()
-        if can_fork:
-            _WORKER_CTX["cand_gen"] = cand_gen
-            _WORKER_CTX["extra_items"] = items
-            ctx = mp.get_context("fork")
-            try:
-                with ctx.Pool(processes=workers) as pool:
-                    tasks = (
-                        (idx, dense_map.get(it["query_text"], []), args.dense_k, args.cap, args.seed)
-                        for idx, it in enumerate(items)
-                    )
-                    extra_results = list(pool.imap(_extra_cand_fork_task, tasks, chunksize=256))
-            finally:
-                _WORKER_CTX.clear()
-        else:
-            ctx = mp.get_context("spawn")
-            with ctx.Pool(
-                processes=workers,
-                initializer=_init_extra_cand_worker,
-                initargs=(args.root_dir,),
-            ) as pool:
-                tasks = (
-                    (
-                        it["work"],
-                        it["list_idx"],
-                        it["mode"],
-                        dense_map.get(it["query_text"], []),
-                        args.dense_k,
-                        args.cap,
-                        args.seed,
-                        it["hard_neg_rors"],
-                        it["gold_ror_ids"],
-                        it["query_text"],
-                    )
-                    for it in items
-                )
-                extra_results = list(pool.imap(_extra_cand_worker_task, tasks, chunksize=128))
-    else:
-        extra_results = [
-            _extra_cand_one(
-                cand_gen,
-                it["work"],
-                it["list_idx"],
-                it["mode"],
-                dense_map.get(it["query_text"], []),
-                args.dense_k,
-                args.cap,
-                args.seed,
-                it["hard_neg_rors"],
-                it["gold_ror_ids"],
-                it["query_text"],
+    fork_pool = None
+    froze_gc = False
+    if workers > 1 and items and _can_use_fork():
+        fork_pool, froze_gc = _open_fork_pool(
+            workers,
+            {"cand_gen": cand_gen, "extra_items": items},
+        )
+
+    had_error = False
+    try:
+        if dense_search_fn is not None:
+            dense_map = dense_search_fn(
+                unique_q,
+                args.model_dir,
+                args.vectors_path,
+                top_k_dense=args.top_k_dense,
+                batch_size=args.batch_size,
+                device=args.device,
             )
-            for it in items
-        ]
+        else:
+            import torch
+            from transformers import AutoModel, AutoTokenizer
+
+            dev = torch.device(args.device or ("cuda" if torch.cuda.is_available() else "cpu"))
+            cfg_path = os.path.join(args.model_dir, "retriever_config.json")
+            query_max_tokens = getattr(args, "query_max_tokens", None)
+            if os.path.exists(cfg_path) and query_max_tokens is None:
+                with open(cfg_path, encoding="utf-8") as f:
+                    query_max_tokens = json.load(f).get("query_max_tokens", 384)
+            query_max_tokens = query_max_tokens or 384
+
+            tok = AutoTokenizer.from_pretrained(args.model_dir)
+            model = AutoModel.from_pretrained(args.model_dir)
+            model = (model.half() if dev.type == "cuda" else model.float()).to(dev).eval()
+            vec_blob = torch.load(args.vectors_path, map_location="cpu")
+            vec_ror_ids: list[str] = vec_blob["ror_ids"]
+            vectors = vec_blob["vectors"].to(dev, dtype=torch.float16 if dev.type == "cuda" else torch.float32)
+
+            dense_map = _dense_search_unique_queries(
+                unique_q,
+                model,
+                tok,
+                vectors,
+                vec_ror_ids,
+                query_max_tokens=query_max_tokens,
+                batch_size=args.batch_size,
+                top_k_dense=args.top_k_dense,
+                device=dev,
+            )
+
+        if workers > 1 and items:
+            if fork_pool is not None:
+                tasks = (
+                    (idx, dense_map.get(it["query_text"], []), args.dense_k, args.cap, args.seed)
+                    for idx, it in enumerate(items)
+                )
+                extra_results = list(fork_pool.imap(_extra_cand_fork_task, tasks, chunksize=256))
+            else:
+                ctx = mp.get_context("spawn")
+                with ctx.Pool(
+                    processes=workers,
+                    initializer=_init_extra_cand_worker,
+                    initargs=(args.root_dir,),
+                ) as pool:
+                    tasks = (
+                        (
+                            it["work"],
+                            it["list_idx"],
+                            it["mode"],
+                            dense_map.get(it["query_text"], []),
+                            args.dense_k,
+                            args.cap,
+                            args.seed,
+                            it["hard_neg_rors"],
+                            it["gold_ror_ids"],
+                            it["query_text"],
+                        )
+                        for it in items
+                    )
+                    extra_results = list(pool.imap(_extra_cand_worker_task, tasks, chunksize=128))
+        else:
+            extra_results = [
+                _extra_cand_one(
+                    cand_gen,
+                    it["work"],
+                    it["list_idx"],
+                    it["mode"],
+                    dense_map.get(it["query_text"], []),
+                    args.dense_k,
+                    args.cap,
+                    args.seed,
+                    it["hard_neg_rors"],
+                    it["gold_ror_ids"],
+                    it["query_text"],
+                )
+                for it in items
+            ]
+    except BaseException:
+        had_error = True
+        raise
+    finally:
+        _close_pool(fork_pool, had_error=had_error, clear_ctx=fork_pool is not None, froze_gc=froze_gc)
 
     cache_rows: list[dict] = []
     for it, (merged_48, pool_hash) in zip(items, extra_results):
@@ -1845,11 +1972,7 @@ def _run_step_with_sentinel(sentinel_path: str, force: bool, step_name: str, fn)
         _log(f"[run_all] Skipping {step_name} (sentinel exists: {sentinel_path})")
         return
     fn()
-    _ensure_parent_dir(sentinel_path)
-    tmp = f"{sentinel_path}.tmp.{os.getpid()}"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump({"step": step_name, "completed_at": time.time()}, f, indent=2)
-    os.replace(tmp, sentinel_path)
+    _atomic_write_json(sentinel_path, {"step": step_name, "completed_at": time.time()})
 
 
 def run_all(args: argparse.Namespace) -> None:

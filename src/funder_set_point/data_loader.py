@@ -348,6 +348,18 @@ class ModeIsolatedCandidateGenerator:
         self.active_ids = self.gen.active_ids
         self.withdrawn = self.gen.withdrawn
 
+    def has_tail_sources(self, san_rec: dict, san_idx: int, mode: str) -> bool:
+        """Return True when `phase='tail'` could inspect statement, venue, or scheme candidates."""
+        if san_rec.get("funding_statement"):
+            return True
+        if (san_rec.get("work_context") or {}).get("venue"):
+            return True
+        if mode in ("funder_and_award", "assertion_set", "work_metadata", "statement_and_assertions"):
+            assertions = san_rec.get("assertions") or ()
+            if 0 <= san_idx < len(assertions) and (assertions[san_idx].get("funding_scheme") or ()):
+                return True
+        return False
+
     def generate_lexical_and_heuristic_candidates(
         self,
         record: dict,

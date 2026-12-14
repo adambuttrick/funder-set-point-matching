@@ -16,6 +16,7 @@ import json
 import math
 import os
 import re
+import threading
 import unicodedata
 from collections import defaultdict
 
@@ -71,6 +72,8 @@ _GENERIC_VENUE_TOKENS = frozenset({
     "zenodo", "figshare", "dryad", "dataverse", "mendeley", "crossref", "datacite",
     "journal", "data", "repo", "repository", "university", "press",
 })
+
+_BIT_FLAGS = np.uint64(1) << np.arange(64, dtype=np.uint64)
 
 
 def _strip_accents(s: str) -> str:
@@ -274,19 +277,18 @@ class FunderCandidateGenerator:
 
         self.synth_uox_lower: dict[str, list[str]] = dict(synth_uox_lower)
         self.active_ids = set(self.ror_by_id)
+        self._tls = threading.local()
         self._build_screen_arrays(vocab)
         self._load_funder_tables()
 
     def __getstate__(self):
         state = self.__dict__.copy()
-        state.pop("_window_bits", None)
-        state.pop("_bit_flags", None)
+        state.pop("_tls", None)
         return state
 
     def __setstate__(self, state):
         self.__dict__.update(state)
-        self._window_bits = np.zeros(len(self.vocab), dtype=np.uint64)
-        self._bit_flags = np.uint64(1) << np.arange(64, dtype=np.uint64)
+        self._tls = threading.local()
 
     def _build_screen_arrays(self, vocab):
         n = len(self.variants)
@@ -322,8 +324,6 @@ class FunderCandidateGenerator:
             n,
         )
         self.df, self.idf_of, self.cut = df, idf, cut
-        self._window_bits = np.zeros(len(vocab), dtype=np.uint64)
-        self._bit_flags = np.uint64(1) << np.arange(64, dtype=np.uint64)
 
     def _lookup_path(self, filename: str, legacy_subdir: str) -> str:
         return resolve_lookup_path(
@@ -435,7 +435,7 @@ class FunderCandidateGenerator:
                             if k and rr:
                                 self.ukri_prefix_to_ror[str(k).upper().rstrip("/")] = rr
 
-    def _screen(self, wins, gather_df=25000, window_bits=None):
+    def _screen(self, wins, gather_df=25000):
         vocab = self.vocab
         ids = [[vocab[w] for w in T if w in vocab] for T in wins]
         u = np.fromiter((x for i in ids for x in i), np.int64)
@@ -451,21 +451,18 @@ class FunderCandidateGenerator:
         tok = self.var_tok[_ranges(self.var_start[v], length)]
         pair = np.repeat(np.arange(len(v)), length)
         if 1 <= len(wins) <= 64:
-            if window_bits is None:
-                window_bits = getattr(self, "_window_bits", None)
-                if window_bits is None or len(window_bits) != len(vocab):
-                    window_bits = np.zeros(len(vocab), dtype=np.uint64)
-                    self._window_bits = window_bits
-            flags = getattr(self, "_bit_flags", None)
-            if flags is None:
-                flags = np.uint64(1) << np.arange(64, dtype=np.uint64)
-                self._bit_flags = flags
+            tls = self._tls
+            buf = getattr(tls, "window_bits", None)
+            if buf is None or len(buf) != len(vocab):
+                buf = np.zeros(len(vocab), dtype=np.uint64)
+                tls.window_bits = buf
+            flags = _BIT_FLAGS
             # Reset touched bits in finally so an interrupted call cannot poison later queries.
             try:
-                np.bitwise_or.at(window_bits, u, flags[j])
-                hit = (window_bits[tok] & flags[win[pair]]) != 0
+                np.bitwise_or.at(buf, u, flags[j])
+                hit = (buf[tok] & flags[win[pair]]) != 0
             finally:
-                window_bits[u] = 0
+                buf[u] = 0
         else:
             keys = np.sort(j * len(vocab) + u)
             key = win[pair] * len(vocab) + tok
@@ -757,7 +754,7 @@ class FunderCandidateGenerator:
                     for rid in self.search_text(sp, context_ccs=ccs, k=6):
                         add_id(rid)
 
-            if target_str and len(ordered) < cap:
+            if target_str and len(ordered) < cap and (ccs or wc.get("venue") or wc.get("affiliation_strings")):
                 folded_target = self.tok.fold(target_str)
                 short_toks = list(
                     dict.fromkeys(

@@ -3,20 +3,24 @@ from __future__ import annotations
 
 import argparse
 import gzip
+import inspect
 import json
 import os
 import pickle
 import re
 import tempfile
+import threading
 import unittest
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from unittest import mock
 
 import numpy as np
 import torch
 
-from funder_set_point import stage1_retriever
+from funder_set_point import candidates as candidates_mod
+from funder_set_point import data_loader, stage1_retriever
 from funder_set_point.candidates import FunderCandidateGenerator, _ranges, segments
 from funder_set_point.data_loader import (
     MODES,
@@ -527,18 +531,25 @@ class TestLexicalThroughput(unittest.TestCase):
         sample_names = [r["name"] for r in self.gen.records[:80]]
         all_wins = [set(self.gen.tok.tokens(name)) for name in sample_names]
 
+        self.assertNotIn("window_bits", inspect.signature(self.gen._screen).parameters)
+        self.assertFalse(hasattr(self.gen, "_window_bits"))
+        self.assertFalse(hasattr(self.gen, "_bit_flags"))
+
         for n_wins in (0, 1, 32, 64, 65, 80):
             wins = all_wins[:n_wins]
             got = self.gen._screen(wins)
             expected = _reference_screen_searchsorted(self.gen, wins)
             self.assertEqual(got, expected, f"_screen mismatch at n_wins={n_wins}")
-            self.assertTrue(np.all(self.gen._window_bits == 0), f"Dirty _window_bits after n_wins={n_wins}")
+            buf = getattr(self.gen._tls, "window_bits", None)
+            if n_wins >= 1:
+                self.assertIsNotNone(buf)
+                self.assertTrue(np.all(buf == 0), f"Dirty tls.window_bits after n_wins={n_wins}")
             if n_wins >= 64:
                 self.assertTrue(any(w_idx == 63 for w_idx in (j for j, _ in got)), "Window index 63 must match")
             if n_wins >= 65:
                 self.assertTrue(any(w_idx == 64 for w_idx in (j for j, _ in got)), "Window index 64 must match")
 
-        # Trigger an exception after bitwise_or.at has written non-zero bits into _window_bits.
+        # Trigger an exception after bitwise_or.at has written non-zero bits into tls.window_bits.
         class _ExplodingFlags:
             def __init__(self, real_flags: np.ndarray):
                 self._real = real_flags
@@ -550,29 +561,29 @@ class TestLexicalThroughput(unittest.TestCase):
                     raise RuntimeError("injected mid-screen failure")
                 return self._real[item]
 
-        orig_flags = self.gen._bit_flags
-        try:
-            self.gen._bit_flags = _ExplodingFlags(orig_flags)
+        with mock.patch.object(candidates_mod, "_BIT_FLAGS", _ExplodingFlags(candidates_mod._BIT_FLAGS)):
             with self.assertRaisesRegex(RuntimeError, "injected mid-screen failure"):
                 self.gen._screen(all_wins[:16])
-            self.assertTrue(np.all(self.gen._window_bits == 0), "_window_bits must be zeroed in finally")
-        finally:
-            self.gen._bit_flags = orig_flags
+            self.assertTrue(np.all(self.gen._tls.window_bits == 0), "tls.window_bits must be zeroed in finally")
 
         # Subsequent queries remain bit-exact after mid-screen failure.
         self.assertEqual(self.gen._screen(all_wins[:16]), _reference_screen_searchsorted(self.gen, all_wins[:16]))
 
-        # Pickling excludes scratch buffers and restores them cleanly on unpickle.
+        # Pickling excludes thread-local scratch state and restores it cleanly on unpickle.
         state = self.gen.__getstate__()
+        self.assertNotIn("_tls", state)
         self.assertNotIn("_window_bits", state)
         self.assertNotIn("_bit_flags", state)
         restored = pickle.loads(pickle.dumps(self.gen))
-        self.assertEqual(restored._window_bits.shape, (len(restored.vocab),))
-        self.assertEqual(restored._window_bits.dtype, np.uint64)
+        self.assertIsInstance(restored._tls, threading.local)
+        self.assertIsNone(getattr(restored._tls, "window_bits", None))
         self.assertEqual(
             restored.search_text("National Science Foundation", k=16),
             self.gen.search_text("National Science Foundation", k=16),
         )
+        self.assertEqual(restored._tls.window_bits.shape, (len(restored.vocab),))
+        self.assertEqual(restored._tls.window_bits.dtype, np.uint64)
+        self.assertTrue(np.all(restored._tls.window_bits == 0))
 
     def test_var_tot_neumaier_parity_and_search_text_reference_equivalence(self) -> None:
         # Exact IEEE-754 float64 bit equality between precomputed var_tot and Python sum().
@@ -1214,6 +1225,527 @@ class TestLexicalThroughput(unittest.TestCase):
         self.assertEqual(len(fused_attempts), 2)
         self.assertTrue(fused_attempts[0].get("fused"))
         self.assertNotIn("fused", fused_attempts[1])
+
+    def test_concurrent_multithreaded_search_and_candidate_generation(self) -> None:
+        queries = [
+            ("National Science Foundation", frozenset({"US"})),
+            ("Medical Research Charity", frozenset({"CN"})),
+            ("Ministerio de Educación y Ciencia (Spain)", frozenset()),
+            ("广东省自然科学基金", frozenset({"CN"})),
+            ("SHARED", frozenset({"GB"})),
+            ("APOLY-KOF", frozenset({"US", "CA"})),
+            (" ; ".join(f"Filler Research Organization {i:03d} Ztoken{i:03d}" for i in range(24)), frozenset()),
+            (" ; ".join(f"Filler Research Organization {i:03d} Ztoken{i:03d}" for i in range(24, 52)), frozenset()),
+        ]
+        records = [
+            {
+                "record_id": f"thr_rec_{idx}",
+                "funding_statement": "Supported by Cinderfall Foundation and Solstice Endowment.",
+                "assertions": [
+                    {
+                        "assertion_idx": 0,
+                        "funder_name": q,
+                        "funding_scheme": ["Special Meridian Program"],
+                        "award_ids": [],
+                        "award_title": ["uob grant"],
+                        "asserted_funder_ids": [],
+                    }
+                ],
+                "work_context": {
+                    "affiliation_countries": list(ccs) or ["GB"],
+                    "affiliation_strings": ["University of Brighton"],
+                    "venue": "alderbrook kestrel",
+                },
+            }
+            for idx, (q, ccs) in enumerate(queries)
+        ]
+
+        ref_search = [self.gen.search_text(q, context_ccs=ccs, k=24) for q, ccs in queries]
+        ref_cands = [self.gen.generate_candidate_ids(rec, 0, cap=32) for rec in records]
+
+        n_threads = 8
+        barrier = threading.Barrier(n_threads)
+        buf_ids_by_thread: list[int] = []
+        buf_lock = threading.Lock()
+
+        def _worker(tid: int) -> None:
+            barrier.wait()
+            for r_idx in range(12):
+                offset = (tid + r_idx) % len(queries)
+                for j in range(len(queries)):
+                    idx = (offset + j) % len(queries)
+                    q, ccs = queries[idx]
+                    got_s = self.gen.search_text(q, context_ccs=ccs, k=24)
+                    if got_s != ref_search[idx]:
+                        raise AssertionError(f"thread {tid} search_text mismatch at idx={idx}: {got_s} != {ref_search[idx]}")
+                    got_c = self.gen.generate_candidate_ids(records[idx], 0, cap=32)
+                    if got_c != ref_cands[idx]:
+                        raise AssertionError(
+                            f"thread {tid} generate_candidate_ids mismatch at idx={idx}: {got_c} != {ref_cands[idx]}"
+                        )
+            buf = self.gen._tls.window_bits
+            if not np.all(buf == 0):
+                raise AssertionError(f"thread {tid} left dirty window_bits")
+            with buf_lock:
+                buf_ids_by_thread.append(id(buf))
+
+        with ThreadPoolExecutor(max_workers=n_threads) as pool:
+            futs = [pool.submit(_worker, tid) for tid in range(n_threads)]
+            for fut in futs:
+                fut.result()
+
+        self.assertEqual(len(set(buf_ids_by_thread)), n_threads)
+
+    def test_uox_mode12_fast_bypass_and_has_tail_sources_across_modes(self) -> None:
+        base_record = {
+            "record_id": "work:uox_tail",
+            "funding_statement": "Supported by Cinderfall Foundation.",
+            "assertions": [
+                {
+                    "assertion_idx": 0,
+                    "funder_name": "uob",
+                    "funding_scheme": ["Special Meridian Program"],
+                    "award_ids": [],
+                    "award_title": ["uob collaborative grant"],
+                    "asserted_funder_ids": [],
+                }
+            ],
+            "work_context": {
+                "affiliation_countries": ["GB"],
+                "affiliation_strings": ["University of Brighton"],
+                "venue": "alderbrook kestrel",
+            },
+        }
+
+        fold_calls: list[str] = []
+        orig_fold = self.gen.tok.fold
+
+        def _spy_fold(s):
+            fold_calls.append(str(s))
+            return orig_fold(s)
+
+        with (
+            mock.patch.object(self.gen, "search_text", return_value=[]),
+            mock.patch.object(self.gen.tok, "fold", side_effect=_spy_fold),
+        ):
+            for mode in ("funder_string", "funder_and_award"):
+                fold_calls.clear()
+                san_rec, san_idx = sanitize_record_for_mode(base_record, 0, mode, self.blocked)
+                ids = self.gen.generate_candidate_ids(san_rec, san_idx, cap=48, phase="head")
+                self.assertEqual(ids, [])
+                self.assertEqual(
+                    fold_calls,
+                    [],
+                    f"Mode {mode} must bypass UOX folding when ccs and work_context are empty",
+                )
+
+            # Mode 4 with affiliation_strings (even without ccs/venue) still triggers UOX matching.
+            affil_only_rec = {
+                "record_id": "work:uox_affil",
+                "assertions": [{"assertion_idx": 0, "funder_name": "uob"}],
+                "work_context": {"affiliation_strings": ["University of Brighton"]},
+            }
+            fold_calls.clear()
+            ids_affil = self.gen.generate_candidate_ids(affil_only_rec, 0, cap=48, phase="head")
+            self.assertIn("https://ror.org/04kp2b655", ids_affil)
+            self.assertGreater(len(fold_calls), 0)
+
+            # Mode 4 with a non-UOX target still folds target once but lazily skips affiliation_strings.
+            non_uox_rec = {
+                "record_id": "work:non_uox",
+                "assertions": [{"assertion_idx": 0, "funder_name": "National Science Foundation"}],
+                "work_context": {
+                    "affiliation_countries": ["US"],
+                    "affiliation_strings": ["Unfolded Affiliation String"],
+                },
+            }
+            fold_calls.clear()
+            self.gen.generate_candidate_ids(non_uox_rec, 0, cap=48, phase="head")
+            self.assertEqual(fold_calls, ["National Science Foundation"])
+
+        # Verify has_tail_sources across Modes 1-5 and individual signal combinations.
+        bare_rec = {
+            "record_id": "work:bare",
+            "assertions": [{"assertion_idx": 0, "funder_name": "National Science Foundation"}],
+        }
+        scheme_only_rec = {
+            "record_id": "work:scheme",
+            "assertions": [
+                {
+                    "assertion_idx": 0,
+                    "funder_name": "National Science Foundation",
+                    "funding_scheme": ["Special Meridian Program"],
+                }
+            ],
+        }
+        venue_only_rec = {
+            "record_id": "work:venue",
+            "assertions": [{"assertion_idx": 0, "funder_name": "National Science Foundation"}],
+            "work_context": {"venue": "alderbrook kestrel"},
+        }
+        stmt_only_rec = {
+            "record_id": "work:stmt",
+            "funding_statement": "Supported by Cinderfall Foundation.",
+            "assertions": [{"assertion_idx": 0, "funder_name": "National Science Foundation"}],
+        }
+
+        for mode in MODES:
+            san_bare, idx_bare = sanitize_record_for_mode(bare_rec, 0, mode, self.blocked)
+            self.assertFalse(self.cand_gen.has_tail_sources(san_bare, idx_bare, mode))
+
+            san_sch, idx_sch = sanitize_record_for_mode(scheme_only_rec, 0, mode, self.blocked)
+            expected_sch = mode != "funder_string"
+            self.assertEqual(self.cand_gen.has_tail_sources(san_sch, idx_sch, mode), expected_sch)
+
+            san_ven, idx_ven = sanitize_record_for_mode(venue_only_rec, 0, mode, self.blocked)
+            expected_ven = mode in ("work_metadata", "statement_and_assertions")
+            self.assertEqual(self.cand_gen.has_tail_sources(san_ven, idx_ven, mode), expected_ven)
+
+            san_stmt, idx_stmt = sanitize_record_for_mode(stmt_only_rec, 0, mode, self.blocked)
+            expected_stmt = mode == "statement_and_assertions"
+            self.assertEqual(self.cand_gen.has_tail_sources(san_stmt, idx_stmt, mode), expected_stmt)
+
+        # Unsanitized Mode 1 with scheme still returns False; out-of-range san_idx returns False safely.
+        self.assertFalse(self.cand_gen.has_tail_sources(scheme_only_rec, 0, "funder_string"))
+        self.assertFalse(self.cand_gen.has_tail_sources(scheme_only_rec, 5, "funder_and_award"))
+        self.assertFalse(self.cand_gen.has_tail_sources(scheme_only_rec, -1, "funder_and_award"))
+
+    def test_can_use_fork_cuda_guard_extra_cand_no_reserialize_and_atomic_save(self) -> None:
+        # _can_use_fork refuses fork on Linux when CUDA is initialized, and allows it when uninitialized.
+        with (
+            mock.patch.object(stage1_retriever.sys, "platform", "linux"),
+            mock.patch.object(stage1_retriever.mp, "get_all_start_methods", return_value=["fork", "spawn"]),
+            mock.patch("torch.cuda.is_initialized", return_value=True),
+        ):
+            self.assertFalse(stage1_retriever._can_use_fork())
+
+        with (
+            mock.patch.object(stage1_retriever.sys, "platform", "linux"),
+            mock.patch.object(stage1_retriever.mp, "get_all_start_methods", return_value=["fork", "spawn"]),
+            mock.patch("torch.cuda.is_initialized", return_value=False),
+        ):
+            self.assertTrue(stage1_retriever._can_use_fork())
+
+        with (
+            mock.patch.object(stage1_retriever.sys, "platform", "darwin"),
+            mock.patch.object(stage1_retriever.mp, "get_all_start_methods", return_value=["fork", "spawn"]),
+            mock.patch("torch.cuda.is_initialized", return_value=False),
+        ):
+            self.assertFalse(stage1_retriever._can_use_fork())
+
+        # _init_fork_cand_worker clamps OMP_NUM_THREADS and torch CPU threads to 1.
+        orig_omp = os.environ.get("OMP_NUM_THREADS")
+        orig_threads = torch.get_num_threads()
+        try:
+            os.environ["OMP_NUM_THREADS"] = "8"
+            with mock.patch("torch.set_num_threads") as mock_set_threads:
+                stage1_retriever._init_fork_cand_worker()
+            self.assertEqual(os.environ.get("OMP_NUM_THREADS"), "1")
+            mock_set_threads.assert_called_once_with(1)
+        finally:
+            if orig_omp is None:
+                os.environ.pop("OMP_NUM_THREADS", None)
+            else:
+                os.environ["OMP_NUM_THREADS"] = orig_omp
+            torch.set_num_threads(orig_threads)
+
+        # On Linux with CUDA already initialized, run_cache_extra_works falls back to spawn (never fork).
+        extra_path = os.path.join(self.root, "extra_cuda_guard.jsonl.gz")
+        _write_gz_jsonl(
+            extra_path,
+            [
+                {
+                    "record_id": "flat_cuda_0",
+                    "mode": "funder_string",
+                    "query_text": "[TARGET] name: National Science Foundation",
+                    "funder_name": "National Science Foundation",
+                    "gold_ror_ids": ["https://ror.org/021nxhr62"],
+                    "hard_neg_rors": ["https://ror.org/01h0zpd94"],
+                }
+            ],
+        )
+        dense_pool = [f"https://ror.org/09fill{i:03d}" for i in range(64)]
+        out_spawn = os.path.join(self.root, "extra_cuda_spawn.jsonl.gz")
+        args_spawn = argparse.Namespace(
+            root_dir=self.root,
+            model_dir="unused",
+            vectors_path="unused",
+            extra_works_jsonl=[extra_path],
+            out_path=out_spawn,
+            out_candidates_dir=None,
+            top_k_dense=64,
+            dense_k=32,
+            cap=48,
+            seed=1363,
+            query_max_tokens=384,
+            batch_size=16,
+            cache_format="jsonl.gz",
+            workers=2,
+            device="cpu",
+            limit=0,
+        )
+        real_get_context = stage1_retriever.mp.get_context
+        contexts_requested: list[str] = []
+
+        def _spy_get_context(method: str):
+            contexts_requested.append(method)
+            return real_get_context(method)
+
+        with (
+            mock.patch.object(stage1_retriever.sys, "platform", "linux"),
+            mock.patch.object(stage1_retriever.mp, "get_all_start_methods", return_value=["fork", "spawn"]),
+            mock.patch("torch.cuda.is_initialized", return_value=True),
+            mock.patch.object(stage1_retriever.mp, "get_context", side_effect=_spy_get_context),
+        ):
+            stage1_retriever.run_cache_extra_works(
+                args_spawn,
+                dense_search_fn=lambda uq, *_a, **_kw: {q: list(dense_pool) for q in uq},
+            )
+        self.assertEqual(contexts_requested, ["spawn"])
+
+        # On Linux when CUDA is uninitialized, run_cache_extra_works opens its fork pool BEFORE dense_search_fn runs.
+        events: list[str] = []
+
+        class _DummyForkPool:
+            def imap(self, fn, tasks, chunksize=1):
+                events.append("imap")
+                return [fn(t) for t in tasks]
+
+            def close(self):
+                events.append("close")
+
+            def terminate(self):
+                events.append("terminate")
+
+            def join(self):
+                events.append("join")
+
+        def _fake_open_fork_pool(workers, worker_ctx):
+            events.append("open_fork_pool")
+            stage1_retriever._WORKER_CTX.clear()
+            stage1_retriever._WORKER_CTX.update(worker_ctx)
+            return _DummyForkPool(), False
+
+        def _recording_dense(uq, *_a, **_kw):
+            events.append("dense_search")
+            return {q: list(dense_pool) for q in uq}
+
+        args_fork = argparse.Namespace(**vars(args_spawn))
+        args_fork.out_path = os.path.join(self.root, "extra_pre_cuda_fork.jsonl.gz")
+        with (
+            mock.patch.object(stage1_retriever, "_can_use_fork", return_value=True),
+            mock.patch.object(stage1_retriever, "_open_fork_pool", side_effect=_fake_open_fork_pool),
+        ):
+            stage1_retriever.run_cache_extra_works(args_fork, dense_search_fn=_recording_dense)
+        self.assertEqual(events, ["open_fork_pool", "dense_search", "imap", "close", "join"])
+        self.assertEqual(stage1_retriever._WORKER_CTX, {})
+
+        # _extra_cand_one forwards query_text into merge_and_shuffle_candidates (no redundant serialize_query).
+        work = {
+            "record_id": "w_no_reserialize",
+            "assertions": [{"assertion_idx": 0, "funder_name": "National Science Foundation"}],
+        }
+        q_text = "[TARGET] name: National Science Foundation"
+        with mock.patch.object(
+            data_loader,
+            "serialize_query",
+            side_effect=AssertionError("serialize_query must not be called when query_text is forwarded"),
+        ):
+            merged, pool_hash = stage1_retriever._extra_cand_one(
+                self.cand_gen,
+                work,
+                0,
+                "funder_string",
+                dense_pool,
+                32,
+                48,
+                1363,
+                ["https://ror.org/01h0zpd94"],
+                ["https://ror.org/021nxhr62"],
+                q_text,
+            )
+        self.assertEqual(pool_hash, q_text)
+        self.assertIn("https://ror.org/01h0zpd94", merged)
+
+        # _atomic_torch_save writes via unique NamedTemporaryFile, replaces atomically, and cleans up on error.
+        vec_dir = os.path.join(self.root, "atomic_vecs")
+        vec_path = os.path.join(vec_dir, "ror_vectors.pt")
+        stage1_retriever._atomic_torch_save({"ror_ids": ["https://ror.org/021nxhr62"], "v": torch.ones(2)}, vec_path)
+        self.assertTrue(os.path.isfile(vec_path))
+        self.assertEqual(os.listdir(vec_dir), ["ror_vectors.pt"])
+        loaded = torch.load(vec_path, map_location="cpu", weights_only=False)
+        self.assertEqual(loaded["ror_ids"], ["https://ror.org/021nxhr62"])
+
+        with mock.patch("torch.save", side_effect=OSError("disk full")):
+            with self.assertRaisesRegex(OSError, "disk full"):
+                stage1_retriever._atomic_torch_save({"ror_ids": ["bad"]}, vec_path)
+        self.assertEqual(os.listdir(vec_dir), ["ror_vectors.pt"])
+        loaded_after = torch.load(vec_path, map_location="cpu", weights_only=False)
+        self.assertEqual(loaded_after["ror_ids"], ["https://ror.org/021nxhr62"])
+
+        # Verify run_eval_and_cache opens ONE pre-CUDA fork pool before model load and reuses it across all 5 splits,
+        # and falls back cleanly to ONE spawn pool when torch.cuda.is_initialized() is True.
+        splits_dir = os.path.join(self.root, "data", "splits")
+        _write_json(os.path.join(splits_dir, "unseen_ror_ids.json"), {"active_unseen_rors": ["https://ror.org/029chgv08"]})
+        sample_work = {
+            "record_id": "eval_w0",
+            "split_origin": "master_annotated",
+            "assertions": [
+                {
+                    "assertion_idx": 0,
+                    "funder_name": "National Science Foundation",
+                    "asserted_funder_ids": [],
+                    "funding_scheme": [],
+                    "award_ids": [],
+                    "award_title": [],
+                    "is_trainable_focal": True,
+                    "ror_labels": {"status": "gold_human", "named_ror_ids": ["https://ror.org/021nxhr62"]},
+                }
+            ],
+        }
+        sample_item = {
+            "record_id": "eval_w0",
+            "assertion_idx": 0,
+            "mode": "funder_string",
+            "query_text": "[TARGET] name: National Science Foundation",
+            "gold_ror_ids": ["https://ror.org/021nxhr62"],
+            "sample_weight": 1.0,
+            "split_origin": "master_annotated",
+            "discrete_split": "master_annotated",
+            "label_status": "gold_human",
+            "seq_no": -1,
+            "num_occurrences": 1,
+            "is_non_latin": False,
+        }
+        eval_events: list[str] = []
+
+        class _EvalDummyPool:
+            def __init__(self, label: str):
+                self.label = label
+
+            def imap(self, fn, tasks, chunksize=1):
+                eval_events.append(f"{self.label}_imap")
+                return [fn(t) for t in tasks]
+
+            def close(self):
+                eval_events.append(f"{self.label}_close")
+
+            def terminate(self):
+                eval_events.append(f"{self.label}_terminate")
+
+            def join(self):
+                eval_events.append(f"{self.label}_join")
+
+        class _DummyEvalModel:
+            def float(self):
+                return self
+
+            def to(self, _dev):
+                eval_events.append("model_to_dev")
+                return self
+
+            def eval(self):
+                return self
+
+        def _fake_eval_open_fork(workers, worker_ctx):
+            eval_events.append("open_fork_pool")
+            stage1_retriever._WORKER_CTX.clear()
+            stage1_retriever._WORKER_CTX.update(worker_ctx)
+            return _EvalDummyPool("fork"), False
+
+        vec_blob_eval = {"ror_ids": ["https://ror.org/021nxhr62"], "vectors": torch.ones((1, 4), dtype=torch.float32)}
+        eval_args = argparse.Namespace(
+            root_dir=self.root,
+            model_dir=os.path.join(self.root, "dummy_model"),
+            vectors_path=vec_path,
+            out_eval_json=os.path.join(self.root, "eval_out.json"),
+            out_candidates_dir=os.path.join(self.root, "eval_cands"),
+            extra_works_jsonl=None,
+            top_k_dense=64,
+            dense_k=32,
+            cap=48,
+            seed=1363,
+            query_max_tokens=128,
+            batch_size=16,
+            cache_format="jsonl.gz",
+            workers=2,
+            device="cpu",
+            limit=0,
+        )
+
+        with (
+            mock.patch.object(stage1_retriever, "_can_use_fork", return_value=True),
+            mock.patch.object(stage1_retriever, "_open_fork_pool", side_effect=_fake_eval_open_fork),
+            mock.patch("transformers.AutoTokenizer.from_pretrained", return_value=object()),
+            mock.patch("transformers.AutoModel.from_pretrained", return_value=_DummyEvalModel()),
+            mock.patch("torch.load", return_value=vec_blob_eval),
+            mock.patch.object(
+                stage1_retriever,
+                "_prepare_split_queries",
+                side_effect=lambda *_a, **_kw: ({"eval_w0": sample_work}, [dict(sample_item)]),
+            ),
+            mock.patch.object(
+                stage1_retriever,
+                "_dense_search_unique_queries",
+                side_effect=lambda uq, *_a, **_kw: {q: list(dense_pool) for q in uq},
+            ),
+        ):
+            stage1_retriever.run_eval_and_cache(eval_args)
+
+        self.assertEqual(eval_events[0], "open_fork_pool")
+        self.assertEqual(eval_events[1], "model_to_dev")
+        self.assertEqual(eval_events.count("open_fork_pool"), 1)
+        self.assertEqual(eval_events.count("fork_imap"), 5)
+        self.assertEqual(eval_events[-2:], ["fork_close", "fork_join"])
+        self.assertEqual(stage1_retriever._WORKER_CTX, {})
+
+        # When CUDA is already initialized on Linux, run_eval_and_cache never forks and reuses ONE spawn pool.
+        eval_events.clear()
+        spawn_pool_creations = 0
+
+        class _FakeSpawnCtx:
+            def Pool(self, processes, initializer=None, initargs=()):
+                nonlocal spawn_pool_creations
+                spawn_pool_creations += 1
+                eval_events.append("open_spawn_pool")
+                if initializer is not None:
+                    initializer(*initargs)
+                return _EvalDummyPool("spawn")
+
+        eval_args_spawn = argparse.Namespace(**vars(eval_args))
+        eval_args_spawn.out_eval_json = os.path.join(self.root, "eval_out_spawn.json")
+        eval_args_spawn.out_candidates_dir = os.path.join(self.root, "eval_cands_spawn")
+        try:
+            with (
+                mock.patch.object(stage1_retriever.sys, "platform", "linux"),
+                mock.patch.object(stage1_retriever.mp, "get_all_start_methods", return_value=["fork", "spawn"]),
+                mock.patch("torch.cuda.is_initialized", return_value=True),
+                mock.patch.object(
+                    stage1_retriever.mp,
+                    "get_context",
+                    side_effect=lambda m: _FakeSpawnCtx() if m == "spawn" else (_ for _ in ()).throw(AssertionError(f"unexpected context {m}")),
+                ),
+                mock.patch("transformers.AutoTokenizer.from_pretrained", return_value=object()),
+                mock.patch("transformers.AutoModel.from_pretrained", return_value=_DummyEvalModel()),
+                mock.patch("torch.load", return_value=vec_blob_eval),
+                mock.patch.object(
+                    stage1_retriever,
+                    "_prepare_split_queries",
+                    side_effect=lambda *_a, **_kw: ({"eval_w0": sample_work}, [dict(sample_item)]),
+                ),
+                mock.patch.object(
+                    stage1_retriever,
+                    "_dense_search_unique_queries",
+                    side_effect=lambda uq, *_a, **_kw: {q: list(dense_pool) for q in uq},
+                ),
+            ):
+                stage1_retriever.run_eval_and_cache(eval_args_spawn)
+        finally:
+            stage1_retriever._WORKER_CTX.clear()
+
+        self.assertEqual(spawn_pool_creations, 1)
+        self.assertEqual(eval_events.count("spawn_imap"), 5)
+        self.assertEqual(eval_events[-2:], ["spawn_close", "spawn_join"])
 
 
 if __name__ == "__main__":
