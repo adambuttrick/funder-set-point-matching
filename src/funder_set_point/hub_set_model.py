@@ -19,6 +19,7 @@ import itertools
 import json
 import math
 import os
+import threading
 from types import SimpleNamespace
 
 import numpy as np
@@ -244,13 +245,15 @@ class SetModel(_NN_MODULE):
         self.head = torch.nn.Linear(encoder.config.hidden_size, 1)
 
     def forward(self, ids, mask, seg, n):
-        h = self.enc(input_ids=ids, attention_mask=mask).last_hidden_state.float()
-        B, _, D = h.shape
-        w = (seg >= 0).float().unsqueeze(-1)
-        idx = (seg.clamp_min(0) + torch.arange(B, device=ids.device).unsqueeze(1) * n).view(-1)
-        sums = torch.zeros(B * n, D, device=ids.device, dtype=torch.float32).index_add_(0, idx, (h * w).view(-1, D))
-        cnt = torch.zeros(B * n, device=ids.device, dtype=torch.float32).index_add_(0, idx, w.view(-1))
-        return self.head(sums / cnt.clamp_min(1.0).unsqueeze(-1)).view(B, n)
+        h = self.enc(input_ids=ids, attention_mask=mask).last_hidden_state
+        with torch.autocast(device_type=ids.device.type, enabled=False):
+            h = h.float()
+            B, _, D = h.shape
+            w = (seg >= 0).float().unsqueeze(-1)
+            idx = (seg.clamp_min(0) + torch.arange(B, device=ids.device).unsqueeze(1) * n).view(-1)
+            sums = torch.zeros(B * n, D, device=ids.device, dtype=torch.float32).index_add_(0, idx, (h * w).view(-1, D))
+            cnt = torch.zeros(B * n, device=ids.device, dtype=torch.float32).index_add_(0, idx, w.view(-1))
+            return self.head(sums / cnt.clamp_min(1.0).unsqueeze(-1)).view(B, n)
 
     def forward_packed(self, ids, cand, cnt, cu_seqlens, max_seqlen):
         """Score every candidate of a packed batch (`Packer.pack`)."""
@@ -262,16 +265,11 @@ class SetModel(_NN_MODULE):
             cnt_f = cnt.float()
             w = self.head.weight[0].float()
             sums = torch.zeros(len(cnt) + 1, device=ids.device, dtype=torch.float32)
-            n_tok = h.shape[0]
-            if n_tok <= 16384:
-                h_f = h if h.dtype == torch.float32 else h.float()
-                sums.index_add_(0, cand, h_f @ w)
-            else:
-                # Slice fp32 casts to cap transient memory on large packed batches without altering fp32 sums.
-                for s in range(0, n_tok, 16384):
-                    e = s + 16384
-                    hs = h[s:e]
-                    sums.index_add_(0, cand[s:e], (hs if hs.dtype == torch.float32 else hs.float()) @ w)
+            # Slice fp32 casts to cap transient memory on large packed batches without altering fp32 sums.
+            for s in range(0, h.shape[0], 16384):
+                e = s + 16384
+                hs = h[s:e]
+                sums.index_add_(0, cand[s:e], (hs if hs.dtype == torch.float32 else hs.float()) @ w)
             return sums[:-1] / cnt_f + self.head.bias.float()
 
     def encode_packed(self, ids, cu_seqlens, max_seqlen):
@@ -283,12 +281,28 @@ class SetModel(_NN_MODULE):
         return enc.final_norm(h)
 
 
-def flash_attn_available() -> bool:
+def flash_attn_available(device=None) -> bool:
+    """Return True when `flash_attn` is importable and the target CUDA device is Ampere (`sm_80`) or newer."""
     try:
         import flash_attn  # noqa: F401
     except ImportError:
         return False
-    return True
+    if device is None:
+        if torch is not None and torch.cuda.is_available():
+            return torch.cuda.get_device_capability()[0] >= 8
+        return True
+    if torch is None:
+        return False
+    if hasattr(device, "type") and not isinstance(device, torch.device):
+        if device.type != "cuda":
+            return False
+        idx = getattr(device, "index", None)
+        dev = torch.device("cuda", idx) if idx is not None else torch.device("cuda")
+    else:
+        dev = device if isinstance(device, torch.device) else torch.device(device)
+    if dev.type != "cuda" or not torch.cuda.is_available():
+        return False
+    return torch.cuda.get_device_capability(dev)[0] >= 8
 
 
 def load_encoder(name_or_path, revision=None, dtype=None, attn_implementation=None, compile=False):
@@ -357,14 +371,16 @@ class Packer:
             dtype=np.int32,
             count=int(self.rlen.sum()),
         )
-        self._pin_slots = None
-        self._pin_device = None
+        self._pin_tls = threading.local()
 
     def __getstate__(self):
         state = self.__dict__.copy()
-        state["_pin_slots"] = None
-        state["_pin_device"] = None
+        state.pop("_pin_tls", None)
         return state
+
+    def __setstate__(self, state):
+        self.__dict__.update(state)
+        self._pin_tls = threading.local()
 
     def __call__(self, items, device):
         """Pack `items` (`[(query_string, [candidate_ror_ids])]`) into padded tensors on `device`."""
@@ -424,6 +440,11 @@ class Packer:
         length = head + np.bincount(item, weights=k + 1, minlength=len(n)).astype(np.int64)
         return SimpleNamespace(st=st, n=n, first=np.cumsum(n) - n, c=c, k=k, length=length)
 
+    def _card_tokens(self, p, c, k):
+        flat = getattr(p, "flat", self.flat)
+        off = getattr(p, "off", self.off)
+        return flat[ranges(off[c], k)]
+
     def pack(self, p, sel):
         """Pack selected items `sel` from `plan` into flat unpadded arrays for `forward_packed`."""
         sel = np.asarray(sel, dtype=np.int64)
@@ -445,9 +466,7 @@ class Packer:
             count=int(hl.sum()),
         )
         rec = ranges(at[~is_head], k)
-        flat = getattr(p, "flat", self.flat)
-        off = getattr(p, "off", self.off)
-        ids[rec] = flat[ranges(off[c], k)]
+        ids[rec] = self._card_tokens(p, c, k)
         ids[at[~is_head] + k] = self.sep
         cand = np.full(len(ids), C, dtype=np.int32)
         cand[rec] = np.repeat(np.arange(C, dtype=np.int32), k)
@@ -464,33 +483,51 @@ class Packer:
                 (x if (tensor_cls and isinstance(x, tensor_cls)) else torch.from_numpy(np.asarray(x))).to(device)
                 for x in arrays
             )
-        # Double-buffered pinned host buffers avoid per-batch allocator churn; sync the slot's
-        # H2D event before overwriting so async DMA cannot read partially overwritten staging data.
-        slots = getattr(self, "_pin_slots", None)
-        if slots is None or getattr(self, "_pin_device", None) != device:
+        # Per-thread, per-(device, stream) double-buffered pinned host buffers avoid allocator churn
+        # and concurrent clobbering; sync the slot's H2D event before overwriting staging data.
+        tls = getattr(self, "_pin_tls", None)
+        if tls is None:
+            tls = threading.local()
+            self._pin_tls = tls
+        stream = torch.cuda.current_stream(device)
+        dev_idx = getattr(device, "index", None)
+        if dev_idx is None:
+            dev_idx = torch.cuda.current_device() if hasattr(torch.cuda, "current_device") else 0
+        stream_key = (dev_idx, getattr(stream, "cuda_stream", stream))
+        rings = getattr(tls, "rings", None)
+        if rings is None:
+            rings = {}
+            tls.rings = rings
+        slots = rings.get(stream_key)
+        if slots is None:
             with torch.cuda.device(device):
                 slots = [({}, torch.cuda.Event(), False), ({}, torch.cuda.Event(), False)]
-            self._pin_slots = slots
-            self._pin_device = device
+            rings[stream_key] = slots
         idx = slot & 1
         bufs, ev, armed = slots[idx]
         if armed:
             ev.synchronize()
             slots[idx] = (bufs, ev, False)
         out = []
-        for key, arr in enumerate(arrays):
-            src = arr if (tensor_cls and isinstance(arr, tensor_cls)) else torch.from_numpy(np.asarray(arr))
-            n = src.numel()
-            buf = bufs.get(key)
-            if buf is None or buf.dtype != src.dtype or buf.numel() < n:
-                cap = max(n, buf.numel() * 2 if (buf is not None and buf.dtype == src.dtype) else 0)
-                buf = torch.empty(cap, dtype=src.dtype, pin_memory=True)
-                bufs[key] = buf
-            view = buf[:n]
-            view.copy_(src.reshape(-1))
-            out.append(view.reshape(src.shape).to(device, non_blocking=True))
-        ev.record(torch.cuda.current_stream(device))
-        slots[idx] = (bufs, ev, True)
+        enqueued = False
+        try:
+            for key, arr in enumerate(arrays):
+                src = arr if (tensor_cls and isinstance(arr, tensor_cls)) else torch.from_numpy(np.asarray(arr))
+                n = src.numel()
+                buf = bufs.get(key)
+                if buf is None or buf.dtype != src.dtype or buf.numel() < n:
+                    cap = max(n, buf.numel() * 2 if (buf is not None and buf.dtype == src.dtype) else 0)
+                    buf = torch.empty(cap, dtype=src.dtype, pin_memory=True)
+                    bufs[key] = buf
+                view = buf[:n]
+                view.copy_(src.reshape(-1))
+                gpu_t = view.reshape(src.shape).to(device, non_blocking=True)
+                enqueued = True
+                out.append(gpu_t)
+        finally:
+            if enqueued:
+                ev.record(stream)
+                slots[idx] = (bufs, ev, True)
         return tuple(out)
 
 
@@ -565,11 +602,19 @@ def _packed_flat_scores(model, packer, items, device, batch_tokens=65536):
         return z_flat, p.n
     order = [i for i in np.argsort(-p.length, kind="stable").tolist() if p.n[i]]
     batches = token_batches(p.length.tolist(), order, batch_tokens)
+    enc = getattr(model, "enc", None)
+    enc_param = next(enc.parameters(), None) if enc is not None and hasattr(enc, "parameters") else None
+    use_amp = device.type == "cuda" and enc_param is not None and enc_param.dtype == torch.float32
+    amp_dtype = cuda_amp_dtype(device) if use_amp else torch.float32
     z_chunks = []
     for step, sel in enumerate(batches):
         ids, cand, cnt, cu, m = packer.pack(p, sel)
         ids, cand, cnt, cu = packer._to_device((ids, cand, cnt, cu), device, step)
-        z_chunks.append(model.forward_packed(ids, cand, cnt, cu, m))
+        if use_amp:
+            with torch.autocast(device_type="cuda", dtype=amp_dtype):
+                z_chunks.append(model.forward_packed(ids, cand, cnt, cu, m))
+        else:
+            z_chunks.append(model.forward_packed(ids, cand, cnt, cu, m))
     z_batched = torch.cat(z_chunks).float().cpu().numpy().astype(np.float64)
     batch_order = np.fromiter(itertools.chain.from_iterable(batches), dtype=np.int64)
     batch_n = p.n[batch_order]
@@ -650,7 +695,7 @@ class SetMatcher:
         self.device = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
         cuda = self.device.type == "cuda"
         conf = AutoConfig.from_pretrained(path)
-        self.packed = cuda and getattr(conf, "model_type", None) == "modernbert" and flash_attn_available()
+        self.packed = cuda and getattr(conf, "model_type", None) == "modernbert" and flash_attn_available(self.device)
         self.model = SetModel(
             load_encoder(
                 path,
