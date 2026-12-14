@@ -45,6 +45,18 @@ def _require_torch():
         raise ModuleNotFoundError("No module named 'torch'")
 
 
+def cuda_amp_dtype(device=None):
+    """Return bf16 on bf16-capable CUDA, fp16 on older CUDA, and fp32 on non-CUDA devices."""
+    _require_torch()
+    if device is None:
+        dev_type = "cuda" if torch.cuda.is_available() else "cpu"
+    else:
+        dev_type = device.type if hasattr(device, "type") else str(device).split(":")[0]
+    if dev_type == "cuda":
+        return torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+    return torch.float32
+
+
 def _clean_list(values, cap=None):
     if not values:
         return []
@@ -243,9 +255,24 @@ class SetModel(_NN_MODULE):
     def forward_packed(self, ids, cand, cnt, cu_seqlens, max_seqlen):
         """Score every candidate of a packed batch (`Packer.pack`)."""
         h = self.encode_packed(ids, cu_seqlens, max_seqlen)
-        t = h.float() @ self.head.weight[0].float()
-        sums = torch.zeros(len(cnt) + 1, device=ids.device, dtype=torch.float32).index_add_(0, cand, t)
-        return sums[:-1] / cnt + self.head.bias.float()
+        # Keep the head projection and candidate reduction in fp32 even under bf16/fp16 autocast.
+        with torch.autocast(device_type=ids.device.type, enabled=False):
+            if cand.dtype != torch.long:
+                cand = cand.long()
+            cnt_f = cnt.float()
+            w = self.head.weight[0].float()
+            sums = torch.zeros(len(cnt) + 1, device=ids.device, dtype=torch.float32)
+            n_tok = h.shape[0]
+            if n_tok <= 16384:
+                h_f = h if h.dtype == torch.float32 else h.float()
+                sums.index_add_(0, cand, h_f @ w)
+            else:
+                # Slice fp32 casts to cap transient memory on large packed batches without altering fp32 sums.
+                for s in range(0, n_tok, 16384):
+                    e = s + 16384
+                    hs = h[s:e]
+                    sums.index_add_(0, cand[s:e], (hs if hs.dtype == torch.float32 else hs.float()) @ w)
+            return sums[:-1] / cnt_f + self.head.bias.float()
 
     def encode_packed(self, ids, cu_seqlens, max_seqlen):
         """Final token states of a packed batch for a ModernBERT encoder using `flash_attention_2`."""
@@ -327,9 +354,17 @@ class Packer:
         self.off = np.cumsum(self.rlen) - self.rlen
         self.flat = np.fromiter(
             itertools.chain.from_iterable(self.ctok.values()),
-            dtype=np.int64,
+            dtype=np.int32,
             count=int(self.rlen.sum()),
         )
+        self._pin_slots = None
+        self._pin_device = None
+
+    def __getstate__(self):
+        state = self.__dict__.copy()
+        state["_pin_slots"] = None
+        state["_pin_device"] = None
+        return state
 
     def __call__(self, items, device):
         """Pack `items` (`[(query_string, [candidate_ror_ids])]`) into padded tensors on `device`."""
@@ -403,21 +438,60 @@ class Packer:
         size = np.empty(B + C, dtype=np.int64)
         size[is_head], size[~is_head] = hl, k + 1
         at = np.cumsum(size) - size
-        ids = np.empty(int(size.sum()), dtype=np.int64)
+        ids = np.empty(int(size.sum()), dtype=np.int32)
         ids[ranges(at[is_head], hl)] = np.fromiter(
             itertools.chain.from_iterable(heads),
-            dtype=np.int64,
+            dtype=np.int32,
             count=int(hl.sum()),
         )
         rec = ranges(at[~is_head], k)
-        ids[rec] = self.flat[ranges(self.off[c], k)]
+        flat = getattr(p, "flat", self.flat)
+        off = getattr(p, "off", self.off)
+        ids[rec] = flat[ranges(off[c], k)]
         ids[at[~is_head] + k] = self.sep
-        cand = np.full(len(ids), C, dtype=np.int64)
-        cand[rec] = np.repeat(np.arange(C), k)
+        cand = np.full(len(ids), C, dtype=np.int32)
+        cand[rec] = np.repeat(np.arange(C, dtype=np.int32), k)
         length = p.length[sel]
         cu = np.zeros(B + 1, dtype=np.int32)
         np.cumsum(length, out=cu[1:])
         return ids, cand, np.maximum(k, 1).astype(np.float32), cu, int(length.max())
+
+    def _to_device(self, arrays, device, slot=0):
+        _require_torch()
+        tensor_cls = getattr(torch, "Tensor", ())
+        if device.type != "cuda":
+            return tuple(
+                (x if (tensor_cls and isinstance(x, tensor_cls)) else torch.from_numpy(np.asarray(x))).to(device)
+                for x in arrays
+            )
+        # Double-buffered pinned host buffers avoid per-batch allocator churn; sync the slot's
+        # H2D event before overwriting so async DMA cannot read partially overwritten staging data.
+        slots = getattr(self, "_pin_slots", None)
+        if slots is None or getattr(self, "_pin_device", None) != device:
+            with torch.cuda.device(device):
+                slots = [({}, torch.cuda.Event(), False), ({}, torch.cuda.Event(), False)]
+            self._pin_slots = slots
+            self._pin_device = device
+        idx = slot & 1
+        bufs, ev, armed = slots[idx]
+        if armed:
+            ev.synchronize()
+            slots[idx] = (bufs, ev, False)
+        out = []
+        for key, arr in enumerate(arrays):
+            src = arr if (tensor_cls and isinstance(arr, tensor_cls)) else torch.from_numpy(np.asarray(arr))
+            n = src.numel()
+            buf = bufs.get(key)
+            if buf is None or buf.dtype != src.dtype or buf.numel() < n:
+                cap = max(n, buf.numel() * 2 if (buf is not None and buf.dtype == src.dtype) else 0)
+                buf = torch.empty(cap, dtype=src.dtype, pin_memory=True)
+                bufs[key] = buf
+            view = buf[:n]
+            view.copy_(src.reshape(-1))
+            out.append(view.reshape(src.shape).to(device, non_blocking=True))
+        ev.record(torch.cuda.current_stream(device))
+        slots[idx] = (bufs, ev, True)
+        return tuple(out)
 
 
 def _scores_from_flat(z_flat: np.ndarray, counts: np.ndarray) -> list[list[float]]:
@@ -448,10 +522,11 @@ def _padded_flat_scores(model, packer, items, device, batch_size=32):
         (i for i in range(len(items)) if counts[i] > 0),
         key=lambda i: len(items[i][1]) * 40 + len(items[i][0]),
     )
+    amp_dtype = cuda_amp_dtype(device)
     for s in range(0, len(order), batch_size):
         idx = order[s:s + batch_size]
         ids, mask, seg, n = packer([items[i] for i in idx], device)
-        with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=device.type == "cuda"):
+        with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=device.type == "cuda"):
             z = model(ids, mask, seg, n).float().cpu().numpy().astype(np.float64)
         for j, i in enumerate(idx):
             c_len = int(counts[i])
@@ -490,14 +565,10 @@ def _packed_flat_scores(model, packer, items, device, batch_tokens=65536):
         return z_flat, p.n
     order = [i for i in np.argsort(-p.length, kind="stable").tolist() if p.n[i]]
     batches = token_batches(p.length.tolist(), order, batch_tokens)
-    pin = device.type == "cuda"
     z_chunks = []
-    for sel in batches:
+    for step, sel in enumerate(batches):
         ids, cand, cnt, cu, m = packer.pack(p, sel)
-        ids, cand, cnt, cu = (
-            (torch.from_numpy(x).pin_memory() if pin else torch.from_numpy(x)).to(device, non_blocking=True)
-            for x in (ids, cand, cnt, cu)
-        )
+        ids, cand, cnt, cu = packer._to_device((ids, cand, cnt, cu), device, step)
         z_chunks.append(model.forward_packed(ids, cand, cnt, cu, m))
     z_batched = torch.cat(z_chunks).float().cpu().numpy().astype(np.float64)
     batch_order = np.fromiter(itertools.chain.from_iterable(batches), dtype=np.int64)
@@ -546,6 +617,9 @@ def calibrate(z, a, b):
     return round(ex / (1.0 + ex), 6)
 
 
+calibrate_prob = calibrate
+
+
 def model_folder(name_or_path, include_cards=True):
     """Return local folder path or download model files (plus optional ROR cards) from the Hub."""
     if os.path.isdir(name_or_path):
@@ -561,11 +635,13 @@ def model_folder(name_or_path, include_cards=True):
 class SetMatcher:
     """High-level inference wrapper for the funder-to-ROR packed set cross-encoder."""
 
-    def __init__(self, path, record_texts=None, device=None, compile=True):
+    def __init__(self, path, record_texts=None, device=None, compile=True, compile_model=None):
         _require_torch()
         from safetensors.torch import load_file
         from transformers import AutoConfig, AutoTokenizer
 
+        if compile_model is not None:
+            compile = compile_model
         if record_texts is None:
             record_texts = load_ror_cards(path)
 
@@ -578,7 +654,7 @@ class SetMatcher:
         self.model = SetModel(
             load_encoder(
                 path,
-                dtype=torch.bfloat16 if cuda else torch.float32,
+                dtype=cuda_amp_dtype(self.device),
                 attn_implementation="flash_attention_2" if self.packed else None,
                 compile=self.packed and compile,
             )
@@ -597,10 +673,20 @@ class SetMatcher:
         )
 
     @classmethod
-    def from_pretrained(cls, name_or_path=DEFAULT_REPO_ID, record_texts=None, device=None, **kw):
+    def from_pretrained(
+        cls,
+        name_or_path=DEFAULT_REPO_ID,
+        record_texts=None,
+        device=None,
+        compile=True,
+        compile_model=None,
+        **kw,
+    ):
         """Load from a local directory or Hugging Face Hub repository."""
+        if compile_model is not None:
+            compile = compile_model
         path = model_folder(name_or_path, include_cards=(record_texts is None))
-        return cls(path, record_texts, device, **kw)
+        return cls(path, record_texts, device, compile=compile, **kw)
 
     def _raw_flat_scores(self, items, batch_size=32, batch_tokens=65536) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """Return `(z_flat, counts, offsets)` of raw fp64 logits in original item order."""
