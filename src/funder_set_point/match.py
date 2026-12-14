@@ -45,6 +45,7 @@ from funder_set_point.dense_retriever import (
     _load_retriever_config,
     _sha256_file,
     _weights_sha256,
+    verify_vectors_fast,
 )
 from funder_set_point.hub_set_model import SetMatcher, format_query
 from funder_set_point.match_io import (
@@ -658,6 +659,14 @@ def _matcher_kwargs(a, blocked: frozenset[str], *, with_set_model: bool) -> dict
 
 def _cmd_retriever(a) -> int:
     t0 = time.perf_counter()
+    fast_shape = verify_vectors_fast(a.record_vectors, a.retriever, a.records)
+    if fast_shape is not None:
+        print(
+            f"retriever vectors ready: shape={fast_shape} path={a.record_vectors} ({time.perf_counter() - t0:.2f} s)",
+            file=sys.stderr,
+            flush=True,
+        )
+        return 0
     records = _load_raw_records(a.records)
     ret = _DenseRetriever(
         a.retriever, records, a.records, None,

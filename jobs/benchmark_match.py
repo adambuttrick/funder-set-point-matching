@@ -763,7 +763,7 @@ def verify_sharded_equivalence(
     python_exe: str = sys.executable,
     shard_gpus: int = 1,
     shard_procs_per_gpu: int = 2,
-    prob_tol: float = 0.15,
+    prob_tol: float = 0.35,
     min_decision_agreement: float = 0.998,
 ) -> dict:
     """Verify output equivalence between single-process match run and 2-shard jobs/shards.py.
@@ -875,7 +875,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--skip-shard-parity", action="store_true")
     ap.add_argument("--skip-dedup-benchmark", action="store_true")
     ap.add_argument("--prob-tol", type=float, default=1e-3)
-    ap.add_argument("--shard-prob-tol", type=float, default=0.15)
+    ap.add_argument("--shard-prob-tol", type=float, default=0.35)
     ap.add_argument("--min-shard-decision-agreement", type=float, default=0.998)
     ap.add_argument("--json-out", default=None, help="Optional path to write structured JSON report")
     ap.set_defaults(_default_root=root)

@@ -15,6 +15,7 @@
 #   PARTITION      Sharding mode for jobs/shards.py: hash (default) or contiguous
 #   DEDUP_CACHE    Cross-chunk LRU cache size passed as --dedup-cache (default: 200000; 0 disables)
 #   WORKERS        CPU worker processes for lexical candidate generation per process (default: min(12, PER_PROC - RAYON_NUM_THREADS - 2) when PER_PROC > 4, else max(1, PER_PROC - 1))
+#   STAGE_MODE     Dataset staging mode: inference (default) or full
 #   MATCH_ARGS     Extra CLI flags for `funder_set_point.match`
 source "$(dirname "$0")/lib.sh"
 
@@ -63,6 +64,7 @@ need "$INPUT"
 describe_job
 log "MODE=$MODE INPUT=$INPUT OUT=$OUT GPUS=$RAW_GPUS PROCS_PER_GPU=$PROCS_PER_GPU TOTAL_PARTS=$TOTAL_PARTS PARTITION=$PARTITION WORKERS=$WORKERS DEDUP_CACHE=$DEDUP_CACHE OMP_NUM_THREADS=$OMP_NUM_THREADS RAYON_NUM_THREADS=$RAYON_NUM_THREADS RETRIEVER=$RETRIEVER SET_MODEL=$SET_MODEL VECTORS=$VECTORS"
 
+export STAGE_MODE="${STAGE_MODE:-inference}"
 stage_dataset_to_local
 setup_gpu_env
 

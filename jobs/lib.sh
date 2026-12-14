@@ -63,18 +63,55 @@ describe_job() {
 }
 
 stage_dataset_to_local() {
+    local stage_mode=${STAGE_MODE:-full}
+    if [ "$stage_mode" != "full" ] && [ "$stage_mode" != "inference" ]; then
+        die "STAGE_MODE must be full or inference (got $stage_mode)"
+    fi
+
     if [ "$STAGE_LOCAL" = 0 ]; then
         ROOT_DIR=${ROOT_DIR:-$DATASET_DIR}
         export ROOT_DIR
-        need \
-            "$ROOT_DIR/data/ror_records/records.jsonl.gz" \
-            "$ROOT_DIR/data/splits/ror_strata_metadata.json.gz"
-        log "using dataset directly at $ROOT_DIR"
+        if [ "$stage_mode" = "inference" ]; then
+            need "$ROOT_DIR/data/ror_records/records.jsonl.gz"
+            log "using dataset directly at $ROOT_DIR (mode=inference)"
+        else
+            need \
+                "$ROOT_DIR/data/ror_records/records.jsonl.gz" \
+                "$ROOT_DIR/data/splits/ror_strata_metadata.json.gz"
+            log "using dataset directly at $ROOT_DIR"
+        fi
         return 0
     fi
 
     ROOT_DIR=${ROOT_DIR:-$WORK/dataset}
     export ROOT_DIR
+
+    if [ "$stage_mode" = "inference" ]; then
+        if { [ -e "$ROOT_DIR/data/.staged" ] || [ -e "$ROOT_DIR/data/.staged_inference" ]; } \
+            && [ -e "$ROOT_DIR/data/ror_records/records.jsonl.gz" ]; then
+            log "inference dataset already staged at $ROOT_DIR/data"
+            return 0
+        fi
+        if [ -d "$DATASET_DIR/data" ]; then
+            need "$DATASET_DIR/data/ror_records/records.jsonl.gz"
+            mkdir -p "$ROOT_DIR/data"
+            rm -f "$ROOT_DIR/data/.staged_inference"
+            log "staging inference dataset from $DATASET_DIR/data to $ROOT_DIR/data"
+            rm -rf "$ROOT_DIR/data/.ror_records.tmp" "$ROOT_DIR/data/.lookups.tmp"
+            cp -r "$DATASET_DIR/data/ror_records" "$ROOT_DIR/data/.ror_records.tmp"
+            rm -rf "$ROOT_DIR/data/ror_records"
+            mv "$ROOT_DIR/data/.ror_records.tmp" "$ROOT_DIR/data/ror_records"
+            if [ -d "$DATASET_DIR/data/lookups" ]; then
+                cp -r "$DATASET_DIR/data/lookups" "$ROOT_DIR/data/.lookups.tmp"
+                rm -rf "$ROOT_DIR/data/lookups"
+                mv "$ROOT_DIR/data/.lookups.tmp" "$ROOT_DIR/data/lookups"
+            fi
+            sync || true
+            touch "$ROOT_DIR/data/.staged_inference"
+        fi
+        need "$ROOT_DIR/data/ror_records/records.jsonl.gz"
+        return 0
+    fi
 
     if [ ! -e "$ROOT_DIR/data/.staged" ]; then
         need \
@@ -280,6 +317,6 @@ PY
 run_preflight_tests() {
     if [ "${RUN_TESTS:-0}" = 1 ]; then
         log "== pre-flight unittest suite"
-        (cd "$CODE" && run env -u ROOT_DIR -u RUN_DIR -u RUN_ID -u BUCKET_ROOT -u STAGE_LOCAL "$PY" -m unittest discover -s tests -v)
+        (cd "$CODE" && run env -u ROOT_DIR -u RUN_DIR -u RUN_ID -u BUCKET_ROOT -u STAGE_LOCAL -u STAGE_MODE "$PY" -m unittest discover -s tests -v)
     fi
 }
