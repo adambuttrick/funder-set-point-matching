@@ -312,6 +312,126 @@ def _infer_local_run(
     return True, scored, threshold, calibration, card_texts
 
 
+def _infer_fast_model(
+    fast_model: str | None,
+    *,
+    prepared: list[dict],
+    unique_queries_ordered: list[str],
+    cand_gen: ModeIsolatedCandidateGenerator,
+    blocked: frozenset[str],
+    card_texts: dict[str, str] | None,
+    device_str: str,
+    args: argparse.Namespace,
+) -> tuple[bool, list[dict] | None, float | None, dict | None, dict | None, dict | None, dict[str, str] | None]:
+    """Run end-to-end FunderFastEngine inference across Mode 1 and richest mode for all wild works."""
+    if not fast_model:
+        return False, None, None, None, None, None, card_texts
+
+    import torch
+
+    from funder_set_point.fast_bundle import FunderFastEngine
+
+    t_fast = time.perf_counter()
+    if card_texts is None:
+        card_texts = build_card_texts(cand_gen.ror_by_id, blocked)
+    records_dir = os.path.join(args.root_dir, "data", "ror_records")
+    engine = FunderFastEngine.from_pretrained(
+        fast_model,
+        records=cand_gen.gen.records,
+        records_dir=records_dir,
+        card_texts=card_texts,
+        gen=cand_gen.gen,
+        device=device_str,
+        fast_cache=getattr(args, "fast_cache", None),
+        quantize_index=bool(getattr(args, "quantize_index", False)),
+    )
+
+    fast_q_enc, fast_dense_list = engine.encode_and_retrieve(
+        unique_queries_ordered,
+        k=args.dense_k,
+        batch_size=args.retriever_batch_size,
+    )
+    q_to_qi = {q: i for i, q in enumerate(unique_queries_ordered)}
+    dense_map = {q: hits for q, hits in zip(unique_queries_ordered, fast_dense_list, strict=True)}
+
+    raw_items: list[tuple[str, str, list[str], list[str]]] = []
+    for item in prepared:
+        for mode_name, q_key in (("funder_string", "query_mode1"), (item["richest_mode"], "query_richest")):
+            q_text = item[q_key]
+            d_hits = dense_map.get(q_text, [])
+            if q_text:
+                cands, _ = cand_gen.merge_and_shuffle_candidates(
+                    item["rec"],
+                    item["focal_idx"],
+                    mode_name,
+                    dense_ror_ids=d_hits,
+                    dense_k=args.dense_k,
+                    cap=args.cap,
+                    seed=args.seed,
+                    shuffle=True,
+                )
+            else:
+                cands = []
+            raw_items.append((q_text, mode_name, d_hits, cands))
+
+    scored: list[dict] = [{"cands": [], "probs": [], "pred_rors": []} for _ in raw_items]
+    active_pos = [i for i, (qt, _, _, _) in enumerate(raw_items) if qt]
+    m4_queries = 0
+    m8_queries = 0
+    total_sl = 0
+    short_w = int(engine.router.policy.short_width)
+    wide_w = int(engine.router.policy.width)
+
+    if active_pos:
+        qi_list = [q_to_qi[raw_items[i][0]] for i in active_pos]
+        sliced_enc = {
+            k: v.index_select(0, torch.as_tensor(qi_list, dtype=torch.long, device=v.device))
+            for k, v in fast_q_enc.items()
+        }
+        fast_out = engine.score_precomputed_pools(
+            [raw_items[i][0] for i in active_pos],
+            [raw_items[i][2] for i in active_pos],
+            [raw_items[i][3] for i in active_pos],
+            [raw_items[i][1] for i in active_pos],
+            query_enc=sliced_enc,
+            batch_size=args.batch_size,
+            batch_tokens=args.batch_tokens,
+            return_full_48=True,
+            seed=args.seed,
+        )
+        for pos, res in zip(active_pos, fast_out, strict=True):
+            cands = raw_items[pos][3]
+            scored[pos] = {
+                "cands": list(cands),
+                "probs": [round(float(p), 6) for p in res["full_probs"]],
+                "pred_rors": list(res["ror_ids"]),
+            }
+            w = int(res["width"])
+            if w == 4 or (short_w != wide_w and w == short_w):
+                m4_queries += 1
+            elif w == 8 or (w == wide_w and w > 0):
+                m8_queries += 1
+            total_sl += len(res["shortlist"])
+
+    n_q = len(active_pos)
+    elapsed = max(time.perf_counter() - t_fast, 1e-9)
+    telemetry = {
+        "n_queries": n_q,
+        "m4_queries": m4_queries,
+        "m8_queries": m8_queries,
+        "m4_fraction": round(m4_queries / n_q, 6) if n_q else 0.0,
+        "mean_shortlist_width": round(total_sl / n_q, 4) if n_q else 0.0,
+        "elapsed_seconds": round(elapsed, 4),
+        "queries_per_second": round(n_q / elapsed, 2) if n_q else 0.0,
+    }
+    threshold = float(engine.reviewer.cfg.get("threshold", engine.router.policy.threshold))
+    calibration = engine.reviewer.cfg.get("calibration")
+    calibration_by_mode = engine.reviewer.cfg.get("calibration_by_mode")
+    del engine
+    _empty_cuda_cache()
+    return True, scored, threshold, calibration, calibration_by_mode, telemetry, card_texts
+
+
 def _resolve_wild_jsonl(args: argparse.Namespace) -> str:
     if getattr(args, "wild_jsonl", None):
         return str(args.wild_jsonl)
@@ -433,6 +553,27 @@ def run_infer(args: argparse.Namespace) -> dict:
         args=args,
     )
 
+    fast_model = getattr(args, "fast_model", None)
+    fast_name = str(getattr(args, "fast_name", None) or "fast_model")
+    (
+        fast_available,
+        fast_scored,
+        fast_threshold,
+        fast_calibration,
+        fast_calibration_by_mode,
+        fast_telemetry,
+        card_texts,
+    ) = _infer_fast_model(
+        fast_model,
+        prepared=prepared,
+        unique_queries_ordered=unique_queries_ordered,
+        cand_gen=cand_gen,
+        blocked=blocked,
+        card_texts=card_texts,
+        device_str=device_str,
+        args=args,
+    )
+
     records_out: list[dict] = []
     for idx, item in enumerate(prepared):
         rec_out = {
@@ -459,6 +600,11 @@ def run_infer(args: argparse.Namespace) -> dict:
             rec_out[cand_name] = {
                 "mode1": cand_scored[2 * idx],
                 "richest": cand_scored[2 * idx + 1],
+            }
+        if fast_available and fast_scored is not None:
+            rec_out[fast_name] = {
+                "mode1": fast_scored[2 * idx],
+                "richest": fast_scored[2 * idx + 1],
             }
         records_out.append(rec_out)
 
@@ -487,6 +633,13 @@ def run_infer(args: argparse.Namespace) -> dict:
             "candidate_available": cand_available,
             "candidate_threshold": cand_threshold,
             "candidate_calibration": cand_calibration,
+            "fast_model": fast_model,
+            "fast_name": fast_name,
+            "fast_available": fast_available,
+            "fast_threshold": fast_threshold,
+            "fast_calibration": fast_calibration,
+            "fast_calibration_by_mode": fast_calibration_by_mode,
+            "fast_router_telemetry": fast_telemetry,
             "dense_k": args.dense_k,
             "cap": args.cap,
             "seed": args.seed,
@@ -498,7 +651,7 @@ def run_infer(args: argparse.Namespace) -> dict:
     print(
         f"[wild_eval infer] Wrote {len(records_out)} predictions to {args.out_json_gz} "
         f"(baseline_available={base_available}, candidate={cand_name}:{cand_available}, "
-        f"elapsed={payload['metadata']['elapsed_seconds']}s)"
+        f"fast={fast_name}:{fast_available}, elapsed={payload['metadata']['elapsed_seconds']}s)"
     )
     return payload
 
@@ -1548,6 +1701,10 @@ def build_infer_parser(ap: argparse.ArgumentParser | None = None) -> argparse.Ar
     ap.add_argument("--baseline-run-dir", "--v1-run-dir", dest="baseline_run_dir", default=None)
     ap.add_argument("--candidate-run-dir", default=None)
     ap.add_argument("--candidate-name", default="candidate_model")
+    ap.add_argument("--fast-model", default=None)
+    ap.add_argument("--fast-name", default="fast_model")
+    ap.add_argument("--fast-cache", default=None)
+    ap.add_argument("--quantize-index", action="store_true")
     ap.add_argument("--out-json-gz", "--out-predictions", dest="out_json_gz", required=True)
     ap.add_argument("--device", default=None)
     ap.add_argument("--batch-size", type=int, default=32)

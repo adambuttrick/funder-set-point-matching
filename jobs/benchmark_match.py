@@ -33,6 +33,7 @@ import time
 
 from funder_set_point.data_loader import sanitize_record_for_mode
 from funder_set_point.match import (
+    DEFAULT_FAST_MODEL,
     DEFAULT_RETRIEVER_REPO,
     DEFAULT_SET_MODEL_REPO,
     FunderMatcher,
@@ -121,11 +122,14 @@ def _build_match_cli_args(
     workers: int,
     device: str | None,
     no_compile: bool,
+    fast: bool = False,
+    fast_model: str | None = None,
+    fast_cache: str | None = None,
+    quantize_index: bool = False,
 ) -> list[str]:
+    use_fast = bool(fast or fast_model)
     args = [
         "--records", records_dir,
-        "--retriever", retriever,
-        "--set-model", set_model,
         "--dense-k", str(dense_k),
         "--cap", str(cap),
         "--seed", str(seed),
@@ -133,10 +137,20 @@ def _build_match_cli_args(
         "--batch-tokens", str(batch_tokens),
         "--workers", str(max(1, workers)),
     ]
+    if use_fast:
+        args.append("--fast")
+        if fast_model:
+            args.extend(["--fast-model", fast_model])
+        if fast_cache:
+            args.extend(["--fast-cache", fast_cache])
+        if quantize_index:
+            args.append("--quantize-index")
+    else:
+        args.extend(["--retriever", retriever, "--set-model", set_model])
+        if record_vectors:
+            args.extend(["--record-vectors", record_vectors])
     if lookups_dir:
         args.extend(["--lookups", lookups_dir])
-    if record_vectors:
-        args.extend(["--record-vectors", record_vectors])
     if device:
         args.extend(["--device", device])
     if no_compile:
@@ -351,13 +365,24 @@ def measure_workload(
     stage2_inputs = [(q, list(c)) for q, c in uniq_pairs]
     stage2_times: list[float] = []
     stage2_peaks: list[float] = []
-    for _ in range(repeat):
-        _cuda_reset_peak(dev)
-        t0 = time.perf_counter()
-        matcher.set_model.predict(stage2_inputs, batch_size, batch_tokens)
-        _cuda_sync(dev)
-        stage2_times.append(time.perf_counter() - t0)
-        stage2_peaks.append(_cuda_peak_gib(dev))
+    if getattr(matcher, "fast_engine", None) is not None:
+        s2_plan = matcher._build_candidate_plan(norm_items)
+        s2_cands_uniq = matcher._run_plan_to_unique_candidates(s2_plan)
+        for _ in range(repeat):
+            _cuda_reset_peak(dev)
+            t0 = time.perf_counter()
+            matcher._score_unique_candidates(s2_plan, s2_cands_uniq, batch_size, batch_tokens)
+            _cuda_sync(dev)
+            stage2_times.append(time.perf_counter() - t0)
+            stage2_peaks.append(_cuda_peak_gib(dev))
+    else:
+        for _ in range(repeat):
+            _cuda_reset_peak(dev)
+            t0 = time.perf_counter()
+            matcher.set_model.predict(stage2_inputs, batch_size, batch_tokens)
+            _cuda_sync(dev)
+            stage2_times.append(time.perf_counter() - t0)
+            stage2_peaks.append(_cuda_peak_gib(dev))
 
     e2e_times: list[float] = []
     e2e_peaks: list[float] = []
@@ -842,6 +867,10 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--retriever", default=DEFAULT_RETRIEVER_REPO, help="Retriever folder or Hub repository")
     ap.add_argument("--set-model", default=DEFAULT_SET_MODEL_REPO, help="Set model folder or Hub repository")
     ap.add_argument("--record-vectors", default=None, help="Optional cached ror_vectors.pt path")
+    ap.add_argument("--fast", action="store_true", help="Benchmark opt-in FunderFastEngine (--fast) path")
+    ap.add_argument("--fast-model", default=None, help="Fast bundle folder or Hub repository (implies --fast)")
+    ap.add_argument("--fast-cache", default=None, help="Optional projected --fast-cache safetensors path")
+    ap.add_argument("--quantize-index", action="store_true", help="Use int8 quantized projected fast cache")
     ap.add_argument("--mode1-input", default=None, help="Mode 1 benchmark or query file (.jsonl/.jsonl.gz/.txt/.txt.gz)")
     ap.add_argument("--works-input", default=None, help="Contextual canonical works file (.jsonl/.jsonl.gz)")
     ap.add_argument("--mode1-limit", type=int, default=2000, help="Max unique Mode 1 strings to time (0 = all)")
@@ -911,12 +940,19 @@ def main(argv: list[str] | None = None) -> int:
         if not mode1_rows:
             mode1_rows, mode1_weights = load_mode1_items(works_path, limit=a.mode1_limit)
 
+    use_fast = bool(a.fast or a.fast_model)
+    eff_fast_model = (a.fast_model or DEFAULT_FAST_MODEL) if use_fast else None
+
     report: dict = {
         "inputs": {
             "records": records_dir,
             "lookups": lookups_dir,
             "retriever": a.retriever,
             "set_model": a.set_model,
+            "fast": use_fast,
+            "fast_model": eff_fast_model,
+            "fast_cache": a.fast_cache,
+            "quantize_index": bool(a.quantize_index),
             "mode1_input": mode1_path,
             "works_input": works_path,
         },
@@ -934,6 +970,10 @@ def main(argv: list[str] | None = None) -> int:
         cap=a.cap,
         seed=a.seed,
         workers=a.workers,
+        fast=use_fast,
+        fast_model=eff_fast_model,
+        fast_cache=a.fast_cache,
+        quantize_index=a.quantize_index,
         compile=not a.no_compile,
     ) as matcher:
         report["hardware"] = _collect_hardware_info(
@@ -989,6 +1029,10 @@ def main(argv: list[str] | None = None) -> int:
         workers=a.workers,
         device=a.device,
         no_compile=a.no_compile,
+        fast=use_fast,
+        fast_model=eff_fast_model,
+        fast_cache=a.fast_cache,
+        quantize_index=a.quantize_index,
     )
     per_shard_workers = max(1, a.workers // max(1, a.shard_gpus * a.shard_procs_per_gpu))
     shard_match_args = _build_match_cli_args(
@@ -1005,6 +1049,10 @@ def main(argv: list[str] | None = None) -> int:
         workers=per_shard_workers,
         device=_normalize_shard_device(a.device),
         no_compile=a.no_compile,
+        fast=use_fast,
+        fast_model=eff_fast_model,
+        fast_cache=a.fast_cache,
+        quantize_index=a.quantize_index,
     )
 
     shards_script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "shards.py")

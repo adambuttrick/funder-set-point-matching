@@ -361,7 +361,7 @@ def _load_split_records_for_eval(
             cand_path = _resolve_candidates_file(candidates_dir, cand_filenames)
             cand_rows = read_candidates_auto(
                 cand_path,
-                columns=("record_id", "assertion_idx", "mode", "query_text", "merged_cands_48", "cands"),
+                columns=("record_id", "assertion_idx", "mode", "query_text", "merged_cands_48", "cands", "dense_top32"),
             )
     cand_by_key = {(str(r["record_id"]), int(r.get("assertion_idx", 0)), r["mode"]): r for r in cand_rows}
 
@@ -418,6 +418,7 @@ def _load_split_records_for_eval(
                 "ror_ids_target_only": e.get("ror_ids_target_only"),
                 "query_text": qt,
                 "raw_cands": extract_cands_from_row(crow),
+                "dense_top32": list(crow.get("dense_top32") or []),
                 "gold_ror_ids": list(gold),
             })
     return records
@@ -479,7 +480,7 @@ def _load_benchmark_records_for_eval(
             )
             cand_rows = read_candidates_auto(
                 cand_path,
-                columns=("record_id", "seq_no", "query_text", "merged_cands_48", "cands"),
+                columns=("record_id", "seq_no", "query_text", "merged_cands_48", "cands", "dense_top32"),
             )
 
     by_id, by_seq, by_qtext = _index_benchmark_rows(cand_rows)
@@ -506,6 +507,7 @@ def _load_benchmark_records_for_eval(
             "num_occurrences": float(b["num_occurrences"]) if b.get("num_occurrences") is not None else 1.0,
             "query_text": crow.get("query_text") or default_qt,
             "raw_cands": extract_cands_from_row(crow),
+            "dense_top32": list(crow.get("dense_top32") or []),
             "gold_ror_ids": list(b.get("output_v2_16") or []),
         })
     return records
@@ -573,6 +575,118 @@ def score_records_once(records, matcher, ror_by_id, seed=20261204, batch_size=32
         r["pred_set"] = set(preds)
         r["gold_set"] = {g for g in r["gold_ror_ids"] if g in ror_by_id}
     return records
+
+
+def score_records_fast(
+    records,
+    fast_engine,
+    *,
+    ror_by_id=None,
+    seed=20261204,
+    batch_size=32,
+    batch_tokens=65536,
+):
+    """Run the fast scorer/router/reviewer pipeline across `records` and return router telemetry."""
+    t0 = time.perf_counter()
+    eff_ror_by_id = ror_by_id if ror_by_id is not None else fast_engine.gen.ror_by_id
+    if not records:
+        return {
+            "n_queries": 0,
+            "m4_queries": 0,
+            "m8_queries": 0,
+            "m4_fraction": 0.0,
+            "mean_shortlist_width": 0.0,
+            "elapsed_seconds": 0.0,
+            "queries_per_second": 0.0,
+        }
+
+    shuffled_cands = []
+    uniq_map = {}
+    uniq_specs = []
+    spec_at = []
+    for r in records:
+        cands = [x for x in r["raw_cands"] if x in eff_ror_by_id]
+        cands = deterministic_shuffle(cands, r["query_text"], seed=seed)
+        shuffled_cands.append(cands)
+        d32 = tuple(str(x) for x in (r.get("dense_top32") or []) if x)
+        spec = (r["query_text"], r.get("mode"), d32, tuple(cands))
+        u_idx = uniq_map.get(spec)
+        if u_idx is None:
+            u_idx = len(uniq_specs)
+            uniq_map[spec] = u_idx
+            uniq_specs.append(spec)
+        spec_at.append(u_idx)
+
+    uniq_results = []
+    for start in range(0, len(uniq_specs), 4096):
+        chunk = uniq_specs[start : start + 4096]
+        uniq_results.extend(
+            fast_engine.score_precomputed_pools(
+                [sp[0] for sp in chunk],
+                [list(sp[2]) for sp in chunk],
+                [list(sp[3]) for sp in chunk],
+                [sp[1] for sp in chunk],
+                batch_size=batch_size,
+                batch_tokens=batch_tokens,
+                return_full_48=True,
+            )
+        )
+
+    short_w = int(fast_engine.router.policy.short_width)
+    wide_w = int(fast_engine.router.policy.width)
+    m4_queries = 0
+    m8_queries = 0
+    total_shortlist_width = 0
+
+    for r, cands, u_idx in zip(records, shuffled_cands, spec_at):
+        res = uniq_results[u_idx]
+        probs = [float(p) for p in res["full_probs"]]
+        logits = [float(z) for z in res["full_logits"]]
+        preds = list(res["ror_ids"])
+        r["cands"] = cands
+        r["logits"] = logits
+        r["probs"] = probs
+        r["pred_ror_ids"] = preds
+        r["cand_set"] = set(cands)
+        r["pred_set"] = set(preds)
+        r["gold_set"] = {g for g in r["gold_ror_ids"] if g in eff_ror_by_id}
+
+        w = int(res["width"])
+        if w == 4 or (short_w != wide_w and w == short_w):
+            m4_queries += 1
+        elif w == 8 or (w == wide_w and w > 0):
+            m8_queries += 1
+        total_shortlist_width += len(res["shortlist"])
+
+    n_q = len(records)
+    elapsed = max(time.perf_counter() - t0, 1e-9)
+    return {
+        "n_queries": n_q,
+        "m4_queries": m4_queries,
+        "m8_queries": m8_queries,
+        "m4_fraction": round(m4_queries / n_q, 6),
+        "mean_shortlist_width": round(total_shortlist_width / n_q, 4),
+        "elapsed_seconds": round(elapsed, 4),
+        "queries_per_second": round(n_q / elapsed, 2),
+    }
+
+
+def _aggregate_fast_telemetry(telemetry_by_split):
+    tot_n = sum(int(t["n_queries"]) for t in telemetry_by_split.values())
+    tot_m4 = sum(int(t["m4_queries"]) for t in telemetry_by_split.values())
+    tot_m8 = sum(int(t["m8_queries"]) for t in telemetry_by_split.values())
+    tot_sl = sum(float(t["mean_shortlist_width"]) * int(t["n_queries"]) for t in telemetry_by_split.values())
+    tot_elapsed = sum(float(t["elapsed_seconds"]) for t in telemetry_by_split.values())
+    return {
+        "n_queries": tot_n,
+        "m4_queries": tot_m4,
+        "m8_queries": tot_m8,
+        "m4_fraction": round(tot_m4 / tot_n, 6) if tot_n else 0.0,
+        "mean_shortlist_width": round(tot_sl / tot_n, 4) if tot_n else 0.0,
+        "elapsed_seconds": round(tot_elapsed, 4),
+        "queries_per_second": round(tot_n / max(tot_elapsed, 1e-9), 2) if tot_n else 0.0,
+        "by_split": telemetry_by_split,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -969,6 +1083,9 @@ def build_parser():
     ap.add_argument("--root-dir", "--data-dir", dest="root_dir", default=root_default)
     ap.add_argument("--candidates-dir", default=None)
     ap.add_argument("--model-dir", default=None)
+    ap.add_argument("--fast-model", default=None)
+    ap.add_argument("--fast-cache", default=None)
+    ap.add_argument("--quantize-index", action="store_true")
     ap.add_argument("--from-predictions-dir", default=None)
     ap.add_argument("--model-config-json", default=None)
     ap.add_argument("--strata-metadata", default=None)
@@ -983,11 +1100,11 @@ def build_parser():
     return ap
 
 
-def main():
+def main(argv=None):
     ap = build_parser()
-    args = ap.parse_args()
-    if not args.from_predictions_dir and (not args.candidates_dir or not args.model_dir):
-        ap.error("--candidates-dir and --model-dir are required unless --from-predictions-dir is provided")
+    args = ap.parse_args(argv)
+    if not args.from_predictions_dir and (not args.candidates_dir or (not args.model_dir and not args.fast_model)):
+        ap.error("--candidates-dir and one of --model-dir or --fast-model are required unless --from-predictions-dir is provided")
 
     t0 = time.time()
     strata_path = args.strata_metadata or os.path.join(args.root_dir, "data", "splits", "ror_strata_metadata.json.gz")
@@ -1010,6 +1127,7 @@ def main():
         ),
     }
     split_rows = {}
+    fast_router_telemetry = None
 
     if args.from_predictions_dir:
         model_cfg = {}
@@ -1039,6 +1157,57 @@ def main():
             cand_rows=bench_pred_rows,
         )
         score_records_from_predictions(bench_rows, bench_pred_rows, ror_by_id, is_benchmark=True)
+    elif args.fast_model:
+        from funder_set_point.candidates import FunderCandidateGenerator
+        from funder_set_point.fast_bundle import FunderFastEngine
+
+        blocked_fundrefs = load_all_blocked_fundrefs(args.root_dir)
+        records_dir = os.path.join(args.root_dir, "data", "ror_records")
+        lookups_cand = os.path.join(args.root_dir, "data", "lookups")
+        lookups_dir = lookups_cand if os.path.isdir(lookups_cand) else None
+        gen = FunderCandidateGenerator(root_dir=args.root_dir, records_dir=records_dir, lookups_dir=lookups_dir)
+        card_texts = build_card_texts(ror_by_id, blocked_fundrefs)
+        fast_engine = FunderFastEngine.from_pretrained(
+            args.fast_model,
+            records=gen.records,
+            records_dir=records_dir,
+            card_texts=card_texts,
+            gen=gen,
+            device=args.device,
+            fast_cache=args.fast_cache,
+            quantize_index=args.quantize_index,
+        )
+
+        telemetry_by_split = {}
+        for sname, cfiles in split_specs.items():
+            rows = _load_split_records_for_eval(args.root_dir, args.candidates_dir, sname, cfiles, limit=args.limit)
+            telemetry_by_split[sname] = score_records_fast(
+                rows,
+                fast_engine,
+                ror_by_id=ror_by_id,
+                seed=args.seed,
+                batch_size=args.batch_size,
+                batch_tokens=args.batch_tokens,
+            )
+            split_rows[sname] = rows
+
+        bench_rows = _load_benchmark_records_for_eval(args.root_dir, args.candidates_dir, limit=args.limit)
+        telemetry_by_split["benchmark_v2_16_aligned"] = score_records_fast(
+            bench_rows,
+            fast_engine,
+            ror_by_id=ror_by_id,
+            seed=args.seed,
+            batch_size=args.batch_size,
+            batch_tokens=args.batch_tokens,
+        )
+        fast_router_telemetry = _aggregate_fast_telemetry(telemetry_by_split)
+        model_cfg = {
+            **fast_engine.reviewer.cfg,
+            "fast_model": args.fast_model,
+            "fast_bundle_schema": fast_engine.manifest.get("schema"),
+            "quantize_index": bool(args.quantize_index),
+            "fast_router_telemetry": fast_router_telemetry,
+        }
     else:
         blocked_fundrefs = load_all_blocked_fundrefs(args.root_dir)
         card_texts = build_card_texts(ror_by_id, blocked_fundrefs)
@@ -1088,6 +1257,8 @@ def main():
         n_boot=args.bootstrap,
         seed=args.seed,
     )
+    if fast_router_telemetry is not None:
+        scorecard["fast_router_telemetry"] = fast_router_telemetry
     scorecard["elapsed_seconds"] = round(time.time() - t0, 2)
 
     os.makedirs(os.path.dirname(os.path.abspath(out_scorecard)), exist_ok=True)
