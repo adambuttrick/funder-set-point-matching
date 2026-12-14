@@ -38,6 +38,7 @@ from funder_set_point.data_loader import (
     load_benchmark_bundle,
     load_split_bundle,
     resolve_supervision_target,
+    sanitize_record_for_mode,
     serialize_mode_query,
 )
 from funder_set_point.records import default_root_dir, parse_quarantined_keys
@@ -610,7 +611,15 @@ def run_train(args: argparse.Namespace) -> dict:
                 model.m.gradient_checkpointing_enable()
             model.m.config.use_cache = False
 
-            opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
+            if dev.type == "cuda":
+                try:
+                    opt = torch.optim.AdamW(
+                        model.parameters(), lr=args.lr, weight_decay=args.weight_decay, fused=True
+                    )
+                except (TypeError, RuntimeError):
+                    opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
+            else:
+                opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
             warm = max(1, int(0.05 * total_steps))
             sched = torch.optim.lr_scheduler.LambdaLR(
                 opt,
@@ -621,7 +630,9 @@ def run_train(args: argparse.Namespace) -> dict:
             model.train()
             global_step = 0
             t_train = time.time()
-            run_loss, run_acc, run_n = 0.0, 0.0, 0
+            run_loss = torch.zeros((), dtype=torch.float32, device=dev)
+            run_acc = torch.zeros((), dtype=torch.float32, device=dev)
+            run_n = 0
             stride = 1 + args.negatives
 
             for epoch in range(args.epochs):
@@ -685,13 +696,14 @@ def run_train(args: argparse.Namespace) -> dict:
                         where[x].append(j)
 
                     target = torch.arange(len(batch), device=dev) * stride
-                    mask = torch.zeros_like(scores, dtype=torch.bool)
+                    mask_cpu = torch.zeros((len(batch), len(pid)), dtype=torch.bool)
                     for i, r in enumerate(batch):
                         gold_col = i * stride
                         for x in pos_by_query[r["query"]]:
                             for j in where.get(x, ()):
                                 if j != gold_col:
-                                    mask[i, j] = True
+                                    mask_cpu[i, j] = True
+                    mask = mask_cpu.to(dev, non_blocking=True)
                     scores = scores.masked_fill(mask, float("-inf"))
 
                     loss = F.cross_entropy(scores, target)
@@ -702,20 +714,25 @@ def run_train(args: argparse.Namespace) -> dict:
                     opt.zero_grad(set_to_none=True)
 
                     global_step += 1
-                    run_loss += float(loss.item())
-                    run_acc += float((scores.argmax(dim=1) == target).float().mean().item())
+                    with torch.no_grad():
+                        run_loss += loss.detach().float()
+                        run_acc += (scores.detach().argmax(dim=1) == target).float().mean()
                     run_n += 1
 
                     if global_step % args.log_every == 0 or global_step == total_steps:
                         el = time.time() - t_train
                         eta_min = (total_steps - global_step) * el / global_step / 60.0
+                        avg_loss = float(run_loss.item()) / run_n
+                        avg_acc = float(run_acc.item()) / run_n
                         _log(
                             f"[train] epoch {epoch + 1}/{args.epochs} step {global_step}/{total_steps} "
-                            f"loss={run_loss / run_n:.4f} acc={run_acc / run_n:.3f} "
+                            f"loss={avg_loss:.4f} acc={avg_acc:.3f} "
                             f"lr={sched.get_last_lr()[0]:.2e} ({el / global_step:.2f}s/step, eta={eta_min:.1f}m)",
                             logf,
                         )
-                        run_loss, run_acc, run_n = 0.0, 0.0, 0
+                        run_loss.zero_()
+                        run_acc.zero_()
+                        run_n = 0
 
             if args.gradient_checkpointing:
                 model.m.gradient_checkpointing_disable()
@@ -998,7 +1015,13 @@ def _init_cand_worker(root_dir: str, compute_lex: bool) -> None:
 def _cand_worker_task(item: tuple[dict, int, str, list[str], int, int, int]) -> tuple[list[str], list[str], str]:
     work, focal_idx, mode, dense_64, dense_k, cap, seed = item
     cg: ModeIsolatedCandidateGenerator = _WORKER_CTX["cand_gen"]
-    lex_48 = cg.generate_lexical_and_heuristic_candidates(work, focal_idx, mode, cap=cap) if _WORKER_CTX["compute_lex"] else []
+    compute_lex = _WORKER_CTX["compute_lex"]
+    san = sanitize_record_for_mode(work, focal_idx, mode, cg.blocked_fundrefs)
+    lex_48 = (
+        cg.generate_lexical_and_heuristic_candidates(work, focal_idx, mode, cap=cap, sanitized=san)
+        if compute_lex
+        else []
+    )
     merged_48, pool_hash = cg.merge_and_shuffle_candidates(
         work,
         focal_idx,
@@ -1008,6 +1031,8 @@ def _cand_worker_task(item: tuple[dict, int, str, list[str], int, int, int]) -> 
         cap=cap,
         seed=seed,
         shuffle=True,
+        sanitized=san,
+        lex_ror_ids=lex_48 if compute_lex else None,
     )
     return lex_48, merged_48, pool_hash
 
@@ -1016,7 +1041,12 @@ def _cand_fork_task(item: tuple[str, int, str, list[str], int, int, int, bool]) 
     rec_id, focal_idx, mode, dense_64, dense_k, cap, seed, compute_lex = item
     work = _WORKER_CTX["works_by_id"][rec_id]
     cg: ModeIsolatedCandidateGenerator = _WORKER_CTX["cand_gen"]
-    lex_48 = cg.generate_lexical_and_heuristic_candidates(work, focal_idx, mode, cap=cap) if compute_lex else []
+    san = sanitize_record_for_mode(work, focal_idx, mode, cg.blocked_fundrefs)
+    lex_48 = (
+        cg.generate_lexical_and_heuristic_candidates(work, focal_idx, mode, cap=cap, sanitized=san)
+        if compute_lex
+        else []
+    )
     merged_48, pool_hash = cg.merge_and_shuffle_candidates(
         work,
         focal_idx,
@@ -1026,6 +1056,8 @@ def _cand_fork_task(item: tuple[str, int, str, list[str], int, int, int, bool]) 
         cap=cap,
         seed=seed,
         shuffle=True,
+        sanitized=san,
+        lex_ror_ids=lex_48 if compute_lex else None,
     )
     return lex_48, merged_48, pool_hash
 
@@ -1311,9 +1343,10 @@ def run_eval_and_cache(args: argparse.Namespace) -> dict:
             for it in items:
                 work = works_by_id[it["record_id"]]
                 d64 = dense_map[it["query_text"]]
+                san = sanitize_record_for_mode(work, it["assertion_idx"], it["mode"], cand_gen.blocked_fundrefs)
                 lex_48 = (
                     cand_gen.generate_lexical_and_heuristic_candidates(
-                        work, it["assertion_idx"], it["mode"], cap=args.cap
+                        work, it["assertion_idx"], it["mode"], cap=args.cap, sanitized=san
                     )
                     if is_eval_split
                     else []
@@ -1327,6 +1360,8 @@ def run_eval_and_cache(args: argparse.Namespace) -> dict:
                     cap=args.cap,
                     seed=args.seed,
                     shuffle=True,
+                    sanitized=san,
+                    lex_ror_ids=lex_48 if is_eval_split else None,
                 )
                 cand_results.append((lex_48, merged_48, pool_hash))
 
@@ -1581,6 +1616,83 @@ def _prepare_extra_works_queries(
     return items
 
 
+def _init_extra_cand_worker(root_dir: str) -> None:
+    blocked = load_all_blocked_fundref_ids(root_dir)
+    _WORKER_CTX["cand_gen"] = ModeIsolatedCandidateGenerator(root_dir, blocked_fundrefs=blocked)
+
+
+def _extra_cand_one(
+    cg: ModeIsolatedCandidateGenerator,
+    work: dict,
+    list_idx: int,
+    mode: str,
+    d64: list[str],
+    dense_k: int,
+    cap: int,
+    seed: int,
+    hard_neg_rors: list[str],
+    gold_ror_ids: list[str],
+    query_text: str,
+) -> tuple[list[str], str]:
+    merged_unshuffled, pool_hash = cg.merge_and_shuffle_candidates(
+        work,
+        list_idx,
+        mode,
+        dense_ror_ids=d64,
+        dense_k=dense_k,
+        cap=cap,
+        seed=seed,
+        shuffle=False,
+    )
+    merged_48 = _force_include_hard_negs_and_shuffle(
+        merged_unshuffled=merged_unshuffled,
+        hard_neg_rors=hard_neg_rors,
+        gold_ror_ids=gold_ror_ids,
+        ror_by_id=cg.ror_by_id,
+        cap=cap,
+        query_text=query_text,
+        seed=seed,
+    )
+    return merged_48, pool_hash
+
+
+def _extra_cand_worker_task(
+    item: tuple[dict, int, str, list[str], int, int, int, list[str], list[str], str],
+) -> tuple[list[str], str]:
+    work, list_idx, mode, d64, dense_k, cap, seed, hard_neg_rors, gold_ror_ids, query_text = item
+    return _extra_cand_one(
+        _WORKER_CTX["cand_gen"],
+        work,
+        list_idx,
+        mode,
+        d64,
+        dense_k,
+        cap,
+        seed,
+        hard_neg_rors,
+        gold_ror_ids,
+        query_text,
+    )
+
+
+def _extra_cand_fork_task(item: tuple[int, list[str], int, int, int]) -> tuple[list[str], str]:
+    idx, d64, dense_k, cap, seed = item
+    it = _WORKER_CTX["extra_items"][idx]
+    return _extra_cand_one(
+        _WORKER_CTX["cand_gen"],
+        it["work"],
+        it["list_idx"],
+        it["mode"],
+        d64,
+        dense_k,
+        cap,
+        seed,
+        it["hard_neg_rors"],
+        it["gold_ror_ids"],
+        it["query_text"],
+    )
+
+
 def run_cache_extra_works(args: argparse.Namespace, dense_search_fn=None) -> dict:
     """Encode `--extra-works-jsonl` queries with Stage 1 retriever, merge lexical + hard_neg_rors, and write parquet/jsonl.gz."""
     os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
@@ -1639,28 +1751,66 @@ def run_cache_extra_works(args: argparse.Namespace, dense_search_fn=None) -> dic
             device=dev,
         )
 
+    workers = int(getattr(args, "workers", 1) or 1)
+    if workers > 1 and items:
+        can_fork = sys.platform != "darwin" and "fork" in mp.get_all_start_methods()
+        if can_fork:
+            _WORKER_CTX["cand_gen"] = cand_gen
+            _WORKER_CTX["extra_items"] = items
+            ctx = mp.get_context("fork")
+            try:
+                with ctx.Pool(processes=workers) as pool:
+                    tasks = (
+                        (idx, dense_map.get(it["query_text"], []), args.dense_k, args.cap, args.seed)
+                        for idx, it in enumerate(items)
+                    )
+                    extra_results = list(pool.imap(_extra_cand_fork_task, tasks, chunksize=256))
+            finally:
+                _WORKER_CTX.clear()
+        else:
+            ctx = mp.get_context("spawn")
+            with ctx.Pool(
+                processes=workers,
+                initializer=_init_extra_cand_worker,
+                initargs=(args.root_dir,),
+            ) as pool:
+                tasks = (
+                    (
+                        it["work"],
+                        it["list_idx"],
+                        it["mode"],
+                        dense_map.get(it["query_text"], []),
+                        args.dense_k,
+                        args.cap,
+                        args.seed,
+                        it["hard_neg_rors"],
+                        it["gold_ror_ids"],
+                        it["query_text"],
+                    )
+                    for it in items
+                )
+                extra_results = list(pool.imap(_extra_cand_worker_task, tasks, chunksize=128))
+    else:
+        extra_results = [
+            _extra_cand_one(
+                cand_gen,
+                it["work"],
+                it["list_idx"],
+                it["mode"],
+                dense_map.get(it["query_text"], []),
+                args.dense_k,
+                args.cap,
+                args.seed,
+                it["hard_neg_rors"],
+                it["gold_ror_ids"],
+                it["query_text"],
+            )
+            for it in items
+        ]
+
     cache_rows: list[dict] = []
-    for it in items:
+    for it, (merged_48, pool_hash) in zip(items, extra_results):
         d64 = dense_map.get(it["query_text"], [])
-        merged_unshuffled, pool_hash = cand_gen.merge_and_shuffle_candidates(
-            it["work"],
-            it["list_idx"],
-            it["mode"],
-            dense_ror_ids=d64,
-            dense_k=args.dense_k,
-            cap=args.cap,
-            seed=args.seed,
-            shuffle=False,
-        )
-        merged_48 = _force_include_hard_negs_and_shuffle(
-            merged_unshuffled=merged_unshuffled,
-            hard_neg_rors=it["hard_neg_rors"],
-            gold_ror_ids=it["gold_ror_ids"],
-            ror_by_id=cand_gen.ror_by_id,
-            cap=args.cap,
-            query_text=it["query_text"],
-            seed=args.seed,
-        )
         cache_rows.append({
             "record_id": it["record_id"],
             "assertion_idx": it["assertion_idx"],

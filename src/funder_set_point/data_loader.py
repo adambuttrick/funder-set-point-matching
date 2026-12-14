@@ -34,6 +34,7 @@ _SPLIT_FILE_MAP = {
 }
 
 _FUNDREF_AID_TYPES = frozenset({"fundref", "doi", "crossref funder id"})
+_WORD_RE = re.compile(r"[^\W_]+")
 
 
 def short_ror_id(ror_id: str) -> str:
@@ -81,7 +82,9 @@ def _resolve_dedup_rors(ror_ids, active_ids: set[str], withdrawn: dict[str, str 
     out = []
     seen = set()
     for r in ror_ids or ():
-        rr = resolve_ror(r, active_ids, withdrawn)
+        if not r:
+            continue
+        rr = r if r in active_ids else resolve_ror(r, active_ids, withdrawn)
         if rr and rr not in seen:
             seen.add(rr)
             out.append(rr)
@@ -300,6 +303,19 @@ def deterministic_shuffle_candidates(ror_ids: list[str], query_text: str, seed: 
     return out
 
 
+class _BlockedAwareResolver:
+    """Picklable wrapper suppressing blocked FundRef IDs before delegating to `_resolve_asserted_id`."""
+
+    def __init__(self, orig_resolve, blocked_fundrefs: frozenset[str]):
+        self._orig_resolve = orig_resolve
+        self._blocked_fundrefs = blocked_fundrefs
+
+    def __call__(self, aid):
+        if _is_blocked_fundref_aid(aid, self._blocked_fundrefs):
+            return []
+        return self._orig_resolve(aid)
+
+
 class ModeIsolatedCandidateGenerator:
     """Mode-isolated wrapper around `FunderCandidateGenerator` with blocked-FundRef suppression."""
 
@@ -325,15 +341,9 @@ class ModeIsolatedCandidateGenerator:
             records_dir=records_dir,
             lookups_dir=lookups_dir,
         )
-
-        orig_resolve = self.gen._resolve_asserted_id
-
-        def _safe_resolve_asserted_id(aid):
-            if _is_blocked_fundref_aid(aid, self.blocked_fundrefs):
-                return []
-            return orig_resolve(aid)
-
-        self.gen._resolve_asserted_id = _safe_resolve_asserted_id
+        self.gen._resolve_asserted_id = _BlockedAwareResolver(
+            self.gen._resolve_asserted_id, self.blocked_fundrefs
+        )
         self.ror_by_id = self.gen.ror_by_id
         self.active_ids = self.gen.active_ids
         self.withdrawn = self.gen.withdrawn
@@ -347,16 +357,20 @@ class ModeIsolatedCandidateGenerator:
         sanitized: tuple[dict, int] | None = None,
         exclude_resolved_ids: set[str] | frozenset[str] | None = None,
         needed_new: int | None = None,
+        phase: str = "full",
+        seed_ordered: list[str] | None = None,
     ) -> list[str]:
         """Generate up to `cap` mode-isolated candidate ROR IDs for `(record, focal_idx)`."""
-        if cap <= 0 or (needed_new is not None and needed_new <= 0):
+        if phase not in ("full", "head", "tail"):
+            raise ValueError(f"Unknown phase: {phase!r}")
+        if cap <= 0 or (phase != "tail" and needed_new is not None and needed_new <= 0):
             return []
         san_rec, san_idx = (
             sanitized
             if sanitized is not None
             else sanitize_record_for_mode(record, focal_idx, mode, self.blocked_fundrefs)
         )
-        rows = self.gen.generate_candidates(
+        out = self.gen.generate_candidate_ids(
             san_rec,
             san_idx,
             cap=cap,
@@ -365,27 +379,34 @@ class ModeIsolatedCandidateGenerator:
             needed_new=needed_new,
             active_ids=self.active_ids,
             withdrawn_map=self.withdrawn,
+            phase=phase,
+            seed_ordered=seed_ordered,
         )
-        out = _resolve_dedup_rors((r["ror_id"] for r in rows), self.active_ids, self.withdrawn)
-        seen = set(out)
+        if phase == "head":
+            return out[:cap]
 
         if mode in ("funder_and_award", "assertion_set", "work_metadata", "statement_and_assertions") and len(out) < cap:
+            seen = set(out)
             new_count = (
                 len(out)
                 if exclude_resolved_ids is None
                 else sum(1 for r in out if r not in exclude_resolved_ids)
             )
             if needed_new is None or new_count < needed_new:
+                active_ids = self.active_ids
+                withdrawn = self.withdrawn
                 for sch in san_rec["assertions"][san_idx].get("funding_scheme") or []:
-                    nk = " ".join(re.findall(r"[^\W_]+", self.gen.tok.fold(sch).lower()))
+                    nk = " ".join(_WORD_RE.findall(self.gen.tok.fold(sch).lower()))
                     for rid in self.gen.scheme_to_rors.get(nk, ()):
-                        if len(out) >= cap:
+                        if len(out) >= cap or (needed_new is not None and new_count >= needed_new):
                             break
-                        rr = resolve_ror(rid, self.active_ids, self.withdrawn)
+                        rr = rid if rid in active_ids else resolve_ror(rid, active_ids, withdrawn)
                         if rr and rr not in seen:
                             seen.add(rr)
                             out.append(rr)
-                    if len(out) >= cap:
+                            if exclude_resolved_ids is None or rr not in exclude_resolved_ids:
+                                new_count += 1
+                    if len(out) >= cap or (needed_new is not None and new_count >= needed_new):
                         break
 
         return out[:cap]
@@ -415,13 +436,17 @@ class ModeIsolatedCandidateGenerator:
         if cap <= 0:
             return [], query_text
 
+        active_ids = self.active_ids
+        withdrawn = self.withdrawn
         merged: list[str] = []
         seen: set[str] = set()
         dense_limit = min(max(0, dense_k), cap)
         for rid in dense_ror_ids or ():
             if len(merged) >= dense_limit:
                 break
-            rr = resolve_ror(rid, self.active_ids, self.withdrawn)
+            if not rid:
+                continue
+            rr = rid if rid in active_ids else resolve_ror(rid, active_ids, withdrawn)
             if rr and rr not in seen:
                 seen.add(rr)
                 merged.append(rr)
@@ -443,7 +468,9 @@ class ModeIsolatedCandidateGenerator:
             for rid in lex_cands:
                 if len(merged) >= cap:
                     break
-                rr = resolve_ror(rid, self.active_ids, self.withdrawn)
+                if not rid:
+                    continue
+                rr = rid if rid in active_ids else resolve_ror(rid, active_ids, withdrawn)
                 if rr and rr not in seen:
                     seen.add(rr)
                     merged.append(rr)
@@ -497,7 +524,7 @@ class ModeIsolatedCandidateGenerator:
         ]
 
         fname = san_rec["assertions"][san_idx].get("funder_name") or ""
-        nv = " ".join(re.findall(r"[^\W_]+", self.gen.tok.fold(fname).lower()))
+        nv = " ".join(_WORD_RE.findall(self.gen.tok.fold(fname).lower()))
         homonym_cands = [
             r
             for r in _resolve_dedup_rors(self.gen.variant_to_rors.get(nv, ()), self.active_ids, self.withdrawn)
