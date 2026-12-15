@@ -814,7 +814,7 @@ def _has_geo_qualifier_in_name(target_name, rrec):
     return False
 
 
-def apply_training_augmentations(tr_row, raw_cands, ror_by_id, seed, epoch_idx):
+def apply_training_augmentations(tr_row, raw_cands, ror_by_id, seed, epoch_idx, *, preserve_width: bool = False):
     """Apply deterministic robustness augmentations (context bleed, sibling ID noise, mid-word split, twin-card)."""
     row_key = f"{tr_row['record_id']}:{tr_row['assertion_idx']}:{tr_row['mode']}"
     digest = hashlib.sha256(f"{seed}:{epoch_idx}:{row_key}".encode("utf-8")).hexdigest()
@@ -829,9 +829,11 @@ def apply_training_augmentations(tr_row, raw_cands, ror_by_id, seed, epoch_idx):
     cands = tr_row["c"]
     ys = tr_row["y"]
     n_pos = sum(1 for val in ys if val >= 0.5)
-    is_nil = n_pos == 0
+    gold_set = {c for c, val in zip(cands, ys) if val >= 0.5}
+    gold_set.update(tr_row.get("gold_ror_ids") or ())
+    is_true_nil = (n_pos == 0) and not bool(tr_row.get("gold_ror_ids"))
 
-    if is_nil and mode in ("work_metadata", "statement_and_assertions") and u_bleed < 0.15:
+    if is_true_nil and mode in ("work_metadata", "statement_and_assertions") and u_bleed < 0.15:
         pool = [cid for cid in (raw_cands or cands)[:5] if cid in ror_by_id]
         if pool:
             k = rng.choice([1, 2]) if len(pool) >= 2 else 1
@@ -840,8 +842,11 @@ def apply_training_augmentations(tr_row, raw_cands, ror_by_id, seed, epoch_idx):
 
     if "[SIBLINGS]" in s and "id: " in s and u_sib < 0.15:
         tail_pool = raw_cands if raw_cands else cands
-        distractor = tail_pool[-1] if tail_pool else cands[-1]
-        s = _perturb_sibling_ids(s, distractor, ror_by_id, strip_only=(rng.random() < 0.5))
+        non_gold = [c for c in tail_pool if c not in gold_set]
+        if non_gold:
+            s = _perturb_sibling_ids(s, non_gold[-1], ror_by_id, strip_only=(rng.random() < 0.5))
+        else:
+            s = _perturb_sibling_ids(s, None, ror_by_id, strip_only=True)
 
     if n_pos == 1 and mode in ("assertion_set", "work_metadata", "statement_and_assertions") and u_split < 0.05:
         s, _ = _apply_midword_split_sibling(s, rng)
@@ -871,14 +876,21 @@ def apply_training_augmentations(tr_row, raw_cands, ror_by_id, seed, epoch_idx):
             alt_loc = rng.choice(avail_locs)
             twin_cid = f"__twin__:{gold_ror}:{alt_loc}"
             new_c = list(cands)
-            if len(new_c) < 48:
+            non_gold_idxs = [i for i in range(len(new_c)) if i != pos_idx]
+            if preserve_width:
+                if not non_gold_idxs:
+                    if s == tr_row["s"]:
+                        return tr_row
+                    out = dict(tr_row)
+                    out["s"] = s
+                    return out
+                new_c[rng.choice(non_gold_idxs)] = twin_cid
+            elif len(new_c) < 48:
                 new_c.append(twin_cid)
+            elif non_gold_idxs:
+                new_c[rng.choice(non_gold_idxs)] = twin_cid
             else:
-                non_gold = [i for i in range(len(new_c)) if i != pos_idx]
-                if non_gold:
-                    new_c[rng.choice(non_gold)] = twin_cid
-                else:
-                    new_c.append(twin_cid)
+                new_c.append(twin_cid)
             rng.shuffle(new_c)
             out = dict(tr_row)
             out["s"] = s

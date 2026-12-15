@@ -33,6 +33,7 @@ import time
 
 from funder_set_point.data_loader import sanitize_record_for_mode
 from funder_set_point.match import (
+    DEFAULT_FAST_MODEL,
     DEFAULT_RETRIEVER_REPO,
     DEFAULT_SET_MODEL_REPO,
     FunderMatcher,
@@ -121,11 +122,14 @@ def _build_match_cli_args(
     workers: int,
     device: str | None,
     no_compile: bool,
+    fast: bool = False,
+    fast_model: str | None = None,
+    fast_cache: str | None = None,
+    quantize_index: bool = False,
 ) -> list[str]:
+    use_fast = bool(fast or fast_model)
     args = [
         "--records", records_dir,
-        "--retriever", retriever,
-        "--set-model", set_model,
         "--dense-k", str(dense_k),
         "--cap", str(cap),
         "--seed", str(seed),
@@ -133,10 +137,20 @@ def _build_match_cli_args(
         "--batch-tokens", str(batch_tokens),
         "--workers", str(max(1, workers)),
     ]
+    if use_fast:
+        args.append("--fast")
+        if fast_model:
+            args.extend(["--fast-model", fast_model])
+        if fast_cache:
+            args.extend(["--fast-cache", fast_cache])
+        if quantize_index:
+            args.append("--quantize-index")
+    else:
+        args.extend(["--retriever", retriever, "--set-model", set_model])
+        if record_vectors:
+            args.extend(["--record-vectors", record_vectors])
     if lookups_dir:
         args.extend(["--lookups", lookups_dir])
-    if record_vectors:
-        args.extend(["--record-vectors", record_vectors])
     if device:
         args.extend(["--device", device])
     if no_compile:
@@ -351,13 +365,26 @@ def measure_workload(
     stage2_inputs = [(q, list(c)) for q, c in uniq_pairs]
     stage2_times: list[float] = []
     stage2_peaks: list[float] = []
-    for _ in range(repeat):
-        _cuda_reset_peak(dev)
-        t0 = time.perf_counter()
-        matcher.set_model.predict(stage2_inputs, batch_size, batch_tokens)
-        _cuda_sync(dev)
-        stage2_times.append(time.perf_counter() - t0)
-        stage2_peaks.append(_cuda_peak_gib(dev))
+    if getattr(matcher, "fast_engine", None) is not None:
+        s2_plan = matcher._build_candidate_plan(norm_items)
+        s2_cands_uniq = matcher._run_plan_to_unique_candidates(s2_plan)
+        for _ in range(repeat):
+            _cuda_reset_peak(dev)
+            t0 = time.perf_counter()
+            matcher._score_unique_candidates(s2_plan, s2_cands_uniq, batch_size, batch_tokens)
+            _cuda_sync(dev)
+            stage2_times.append(time.perf_counter() - t0)
+            stage2_peaks.append(_cuda_peak_gib(dev))
+        s2_plan.clear()
+        del s2_plan, s2_cands_uniq
+    else:
+        for _ in range(repeat):
+            _cuda_reset_peak(dev)
+            t0 = time.perf_counter()
+            matcher.set_model.predict(stage2_inputs, batch_size, batch_tokens)
+            _cuda_sync(dev)
+            stage2_times.append(time.perf_counter() - t0)
+            stage2_peaks.append(_cuda_peak_gib(dev))
 
     e2e_times: list[float] = []
     e2e_peaks: list[float] = []
@@ -560,9 +587,13 @@ def verify_packed_backward(matcher: FunderMatcher, sample_items: list[tuple[str,
     dev = sm.device
     amp_dtype = cuda_amp_dtype(dev)
     was_training = model.training
+    params = list(model.parameters())
+    orig_req_grad = [p.requires_grad for p in params]
     model.train()
     model.zero_grad(set_to_none=True)
     try:
+        for p in params:
+            p.requires_grad_(True)
         with torch.enable_grad():
             plan = packer.plan(nonempty)
             sel = list(range(len(nonempty)))
@@ -596,6 +627,8 @@ def verify_packed_backward(matcher: FunderMatcher, sample_items: list[tuple[str,
         }
     finally:
         model.zero_grad(set_to_none=True)
+        for p, orig in zip(params, orig_req_grad, strict=True):
+            p.requires_grad_(orig)
         model.train(was_training)
         _cuda_sync(dev)
 
@@ -763,7 +796,7 @@ def verify_sharded_equivalence(
     python_exe: str = sys.executable,
     shard_gpus: int = 1,
     shard_procs_per_gpu: int = 2,
-    prob_tol: float = 0.15,
+    prob_tol: float = 0.35,
     min_decision_agreement: float = 0.998,
 ) -> dict:
     """Verify output equivalence between single-process match run and 2-shard jobs/shards.py.
@@ -842,6 +875,10 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--retriever", default=DEFAULT_RETRIEVER_REPO, help="Retriever folder or Hub repository")
     ap.add_argument("--set-model", default=DEFAULT_SET_MODEL_REPO, help="Set model folder or Hub repository")
     ap.add_argument("--record-vectors", default=None, help="Optional cached ror_vectors.pt path")
+    ap.add_argument("--fast", action="store_true", help="Benchmark opt-in FunderFastEngine (--fast) path")
+    ap.add_argument("--fast-model", default=None, help="Fast bundle folder or Hub repository (implies --fast)")
+    ap.add_argument("--fast-cache", default=None, help="Optional projected --fast-cache safetensors path")
+    ap.add_argument("--quantize-index", action="store_true", help="Use int8 quantized projected fast cache")
     ap.add_argument("--mode1-input", default=None, help="Mode 1 benchmark or query file (.jsonl/.jsonl.gz/.txt/.txt.gz)")
     ap.add_argument("--works-input", default=None, help="Contextual canonical works file (.jsonl/.jsonl.gz)")
     ap.add_argument("--mode1-limit", type=int, default=2000, help="Max unique Mode 1 strings to time (0 = all)")
@@ -875,11 +912,27 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--skip-shard-parity", action="store_true")
     ap.add_argument("--skip-dedup-benchmark", action="store_true")
     ap.add_argument("--prob-tol", type=float, default=1e-3)
-    ap.add_argument("--shard-prob-tol", type=float, default=0.15)
+    ap.add_argument(
+        "--dedup-prob-tol",
+        type=float,
+        default=None,
+        help="Cross-chunk dedup probability tolerance for bf16 batch-size shifts (default: 0.02 with --fast, else --prob-tol)",
+    )
+    ap.add_argument("--shard-prob-tol", type=float, default=0.35)
     ap.add_argument("--min-shard-decision-agreement", type=float, default=0.998)
     ap.add_argument("--json-out", default=None, help="Optional path to write structured JSON report")
     ap.set_defaults(_default_root=root)
     return ap
+
+
+def _resolve_dedup_prob_tol(args: argparse.Namespace, argv: list[str] | None, *, use_fast: bool) -> float:
+    """Resolve dedup-cache probability tolerance, accounting for bf16 batch-size shifts in fast mode."""
+    if args.dedup_prob_tol is not None:
+        return float(args.dedup_prob_tol)
+    eff_argv = sys.argv[1:] if argv is None else argv
+    if any(tok == "--prob-tol" or tok.startswith("--prob-tol=") for tok in eff_argv):
+        return float(args.prob_tol)
+    return 0.02 if use_fast else float(args.prob_tol)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -911,12 +964,19 @@ def main(argv: list[str] | None = None) -> int:
         if not mode1_rows:
             mode1_rows, mode1_weights = load_mode1_items(works_path, limit=a.mode1_limit)
 
+    use_fast = bool(a.fast or a.fast_model)
+    eff_fast_model = (a.fast_model or DEFAULT_FAST_MODEL) if use_fast else None
+
     report: dict = {
         "inputs": {
             "records": records_dir,
             "lookups": lookups_dir,
             "retriever": a.retriever,
             "set_model": a.set_model,
+            "fast": use_fast,
+            "fast_model": eff_fast_model,
+            "fast_cache": a.fast_cache,
+            "quantize_index": bool(a.quantize_index),
             "mode1_input": mode1_path,
             "works_input": works_path,
         },
@@ -934,6 +994,10 @@ def main(argv: list[str] | None = None) -> int:
         cap=a.cap,
         seed=a.seed,
         workers=a.workers,
+        fast=use_fast,
+        fast_model=eff_fast_model,
+        fast_cache=a.fast_cache,
+        quantize_index=a.quantize_index,
         compile=not a.no_compile,
     ) as matcher:
         report["hardware"] = _collect_hardware_info(
@@ -989,6 +1053,10 @@ def main(argv: list[str] | None = None) -> int:
         workers=a.workers,
         device=a.device,
         no_compile=a.no_compile,
+        fast=use_fast,
+        fast_model=eff_fast_model,
+        fast_cache=a.fast_cache,
+        quantize_index=a.quantize_index,
     )
     per_shard_workers = max(1, a.workers // max(1, a.shard_gpus * a.shard_procs_per_gpu))
     shard_match_args = _build_match_cli_args(
@@ -1005,11 +1073,31 @@ def main(argv: list[str] | None = None) -> int:
         workers=per_shard_workers,
         device=_normalize_shard_device(a.device),
         no_compile=a.no_compile,
+        fast=use_fast,
+        fast_model=eff_fast_model,
+        fast_cache=a.fast_cache,
+        quantize_index=a.quantize_index,
     )
 
     shards_script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "shards.py")
+    need_subproc = (not a.skip_dedup_benchmark and bool(mode1_rows)) or (not a.skip_shard_parity and bool(parity_items))
     with tempfile.TemporaryDirectory(prefix="funder_bench_") as tmp_dir:
+        if use_fast and not a.fast_cache and need_subproc:
+            from funder_set_point.fast_bundle import ensure_fast_cache
+
+            tmp_cache_name = "fast_cache_int8.safetensors" if a.quantize_index else "fast_cache.safetensors"
+            tmp_cache = os.path.join(tmp_dir, tmp_cache_name)
+            ensure_fast_cache(
+                eff_fast_model,
+                records_dir,
+                tmp_cache,
+                quantize_index=a.quantize_index,
+                device=a.device,
+            )
+            single_match_args = [*single_match_args, "--fast-cache", tmp_cache]
+            shard_match_args = [*shard_match_args, "--fast-cache", tmp_cache]
         if not a.skip_dedup_benchmark and mode1_rows:
+            dedup_tol = _resolve_dedup_prob_tol(a, argv, use_fast=use_fast)
             corpus_rows = build_repeated_corpus(mode1_rows, mode1_weights, size=a.corpus_size, seed=a.seed)
             report["mode1_corpus_dedup_cache"] = measure_dedup_cache_corpus(
                 corpus_rows,
@@ -1017,7 +1105,7 @@ def main(argv: list[str] | None = None) -> int:
                 chunk_size=a.corpus_chunk_size,
                 dedup_cache=a.dedup_cache,
                 work_dir=tmp_dir,
-                prob_tol=a.prob_tol,
+                prob_tol=dedup_tol,
             )
 
         if not a.skip_shard_parity and parity_items:

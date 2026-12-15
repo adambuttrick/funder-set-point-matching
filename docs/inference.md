@@ -1,15 +1,17 @@
 # Inference
 
-This document explains how to link funder assertions to ROR v2.16 records with the trained retriever and set model. The inference code lives in `src/funder_set_point/match.py`, `src/funder_set_point/dense_retriever.py`, `src/funder_set_point/match_io.py`, `src/funder_set_point/hub_set_model.py`, `src/funder_set_point/candidates.py`, and `src/funder_set_point/data_loader.py`.
+This document explains how to link funder assertions to ROR v2.16 records with the trained retriever and set model. The inference code lives in `src/funder_set_point/match.py`, `src/funder_set_point/dense_retriever.py`, `src/funder_set_point/match_io.py`, `src/funder_set_point/hub_set_model.py`, `src/funder_set_point/candidates.py`, `src/funder_set_point/data_loader.py`, and the opt-in fast modules `fast_bundle.py`, `fast_encoder.py`, `fast_features.py`, `fast_scorer.py`, and `fast_router.py`.
 
 | Module | Role |
 |---|---|
-| `match.py` | Runs the end-to-end pipeline, two-phase lexical dispatch, `retriever` prewarming, and `FunderMatcher` Python class |
-| `dense_retriever.py` | Encodes queries and ROR cards with config-aware atomic `ror_vectors.pt` caching and Hub vector fallback |
+| `match.py` | Runs the end-to-end pipeline, two-phase lexical dispatch, `retriever` and `fast-cache` prewarming, and the `FunderMatcher` Python class |
+| `dense_retriever.py` | Encodes queries and ROR cards with config-aware atomic `ror_vectors.pt` caching, CPU metadata verification, and Hub vector fallback |
 | `match_io.py` | Normalizes `.txt`/`.txt.gz` and `.jsonl`/`.jsonl.gz` inputs, manages the bounded `--dedup-cache` LRU, and handles async chunk writing |
 | `hub_set_model.py` | Provides the standalone `SetMatcher` loader, `Packer`, and `format_query` with zero training dependencies |
-| `candidates.py` | Implements `FunderCandidateGenerator` for lexical windows, acronyms, schemes, grant prefixes, and external IDs |
+| `candidates.py` | Implements `FunderCandidateGenerator` for lexical windows, acronyms, schemes, grant prefixes, external IDs, and lineage indices |
 | `data_loader.py` | Implements `ModeIsolatedCandidateGenerator`, compact card formatting, and deterministic candidate shuffling |
+| `fast_bundle.py` | Loads and verifies `funder-fast-v1` bundles, builds or loads projected `--fast-cache` indices, and exposes `FunderFastEngine` |
+| `fast_encoder.py`, `fast_features.py`, `fast_scorer.py`, `fast_router.py` | Encode E5 query and passage interactions once, score 48-candidate pools with 88 features, and route shortlists of width 4 or 8 to the overlaid reviewer |
 
 ## What you need
 
@@ -43,9 +45,46 @@ uv run python -m funder_set_point.match retriever \
     --record-vectors ror_vectors.pt
 ```
 
-Prewarming `ror_vectors.pt` once before launching multiple processes stops parallel workers from encoding the ROR registry at the same time.
+Prewarming `ror_vectors.pt` once before launching multiple processes stops parallel workers from encoding the ROR registry at the same time. When `ror_vectors.pt` already matches the records hash, retriever weights, and card settings, `match retriever` verifies the `.meta.json` sidecar or PyTorch zip header on CPU without loading `SentenceTransformer` on GPU or reading the 232 MB vector tensor, exiting in under 0.1 seconds.
 
 `match run` overlaps the next chunk's CPU preparation and lexical matching with Stage 2 GPU scoring. Pass `--workers N` greater than 1 to `run` or `candidates` to run a persistent multiprocessing lexical pool alongside GPU dense retrieval.
+
+## Opt-in fast mode
+
+The default `match run` path scores all 48 Stage 1 candidates with the full `mmBERT-base` set model. Pass `--fast` or `--fast-model` to opt into the faster shortlist pipeline instead.
+
+```bash
+uv run python -m funder_set_point.match run --fast \
+    --input queries.jsonl \
+    --records dataset/data/ror_records --lookups dataset/data/lookups \
+    --fast-model adambuttrick/funder-set-point-fast \
+    --fast-cache fast_cache.safetensors \
+    --out answers.jsonl
+```
+
+Passing `--fast-model` implies `--fast`. Passing `--fast` without `--fast-model` resolves `adambuttrick/funder-set-point-fast`.
+
+The fast engine runs four steps per query without encoding queries twice:
+
+1. **Single-pass E5 encoding and dense retrieval.** The frozen E5 encoder produces pooled query vectors, four quarter-span slots, projected token vectors, token IDs, and Layer-8 contextual states in one forward pass, then retrieves top-32 dense candidates from the projected passage index.
+2. **Interaction scoring over all 48 candidates.** `InteractionScorer` combines 48 token-interaction features, 12 ROR parent-child graph features, 28 mode-isolated provenance features, and Layer-8 bidirectional token alignment over the merged 48-candidate pool.
+3. **Shortlist routing with safety guarantees.** `FunderBenefitRouter` picks width 4 for clean high-margin queries and width 8 for Mode 5, compound names, bare homonyms, ambiguous acronyms, bare schemes, or tight margins. Shortlist assembly preserves cross-lineage homonym twins and grounded compound parent-child pairs so bare homonym abstention and multi-ROR completeness stay intact.
+4. **Shortlist review with dual Platt calibration.** An overlaid packed `mmBERT-base` reviewer scores only the 4-card or 8-card shortlist and applies `mode1` or `contextual` Platt scaling at threshold `0.5`.
+
+### Projected cache and int8 quantization
+
+`--fast-cache` saves the projected E5 passage tables in a `.safetensors` file keyed by the records hash, retriever weights, scorer weights, card settings, and quantization flag. Add `--quantize-index` to store the projected token tables in symmetric int8 with fp16 scales for lower disk and GPU memory usage.
+
+Prewarm the projected cache once before launching sharded or multi-process runs with `match fast-cache`:
+
+```bash
+uv run python -m funder_set_point.match fast-cache \
+    --records dataset/data/ror_records \
+    --fast-model adambuttrick/funder-set-point-fast \
+    --fast-cache fast_cache.safetensors
+```
+
+Add `--quantize-index` to `match fast-cache` when prewarming an int8 cache. On a warm cache hit, `match fast-cache` checks safetensors metadata on CPU without loading E5 or the reviewer, prints `warm-hit` to stderr, and exits with code 0.
 
 ### Accepted input formats
 
@@ -141,6 +180,23 @@ with FunderMatcher(
 
 Set `workers` above 1 to enable a persistent CPU lexical pool. Using a `with` block or calling the `close` method shuts down the worker pool after matching finishes.
 
+To use opt-in fast mode from Python, pass `fast=True` or a `fast_model` path:
+
+```python
+from funder_set_point.match import FunderMatcher
+
+with FunderMatcher(
+    records_dir="dataset/data/ror_records",
+    lookups_dir="dataset/data/lookups",
+    fast=True,
+    fast_model="adambuttrick/funder-set-point-fast",
+    fast_cache="fast_cache.safetensors",
+    quantize_index=False,
+    workers=16,
+) as m:
+    results = m.match(["National Science Foundation"])
+```
+
 ### Standalone Hub set model
 
 `funder_set_point.hub_set_model` has zero imports from the rest of the repository and requires only `torch`, `transformers`, `safetensors`, `huggingface_hub`, and `numpy`. When `record_texts` is omitted, `SetMatcher.from_pretrained` downloads `ror_v2_16/ror_cards.jsonl.gz` automatically from the model repository.
@@ -221,4 +277,4 @@ uv run python jobs/benchmark_match.py \
     --json-out benchmark_report.json
 ```
 
-The script measures warm Stage 1 dense and lexical throughput, Stage 2 packed `mmBERT-base` throughput, end-to-end `assertions/s`, and peak CUDA allocated memory in GiB via `torch.cuda.max_memory_allocated` on both Mode 1 queries and Mode 4/5 contextual works, plus cross-chunk `--dedup-cache` speedup on a repeated Mode 1 corpus. It verifies exact candidate equivalence across single-pass `phase="full"` with `workers=1`, explicit two-phase lexical dispatch, and parallel `FunderMatcher.candidates`, checks output parity between single-process `match run` and 2-shard `jobs/shards.py` in both `hash` and `contiguous` modes, and runs a packed `flash_attention_2` backward autograd check when CUDA and `flash-attn` are available.
+The script measures warm Stage 1 dense and lexical throughput, Stage 2 packed `mmBERT-base` throughput, end-to-end `assertions/s`, and peak CUDA allocated memory in GiB via `torch.cuda.max_memory_allocated` on both Mode 1 queries and Mode 4/5 contextual works, plus cross-chunk `--dedup-cache` speedup on a repeated Mode 1 corpus. It verifies exact candidate equivalence across single-pass `phase="full"` with `workers=1`, explicit two-phase lexical dispatch, and parallel `FunderMatcher.candidates`, checks output parity between single-process `match run` and 2-shard `jobs/shards.py` in both `hash` and `contiguous` modes, and runs a packed `flash_attention_2` backward autograd check when CUDA and `flash-attn` are available. Pass `--fast`, `--fast-model`, `--fast-cache`, and optional `--quantize-index` to benchmark the fast path with the same parity checks.

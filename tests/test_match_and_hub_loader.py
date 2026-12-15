@@ -251,11 +251,14 @@ class TestHubLoaderAndPublisher(unittest.TestCase):
     def test_publish_hf_models_prose_sanitization_and_staging(self) -> None:
         ret_md = phm.build_retriever_readme()
         set_md = phm.build_set_model_readme()
+        fast_md = phm.build_fast_model_readme()
         phm.validate_readme_prose(ret_md, "retriever README.md")
         phm.validate_readme_prose(set_md, "set_model README.md")
+        phm.validate_readme_prose(fast_md, "fast_model README.md")
         for forbidden in (r"\bv2\.1\b", r"\bv3\.1\b", r"\bv2_1\b", r"\bv3_1\b"):
             self.assertIsNone(re.search(forbidden, ret_md))
             self.assertIsNone(re.search(forbidden, set_md))
+            self.assertIsNone(re.search(forbidden, fast_md))
 
         for bad in (
             "Text with em dash \u2014 bad.",
@@ -401,6 +404,100 @@ class TestHubLoaderAndPublisher(unittest.TestCase):
             mod = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(mod)
             self.assertEqual(mod.load_ror_cards(repo_set), {"https://ror.org/01": "[01] Test Org"})
+
+            src_fast = os.path.join(tmp, "src_fast")
+            os.makedirs(os.path.join(src_fast, "bundle", "retriever"), exist_ok=True)
+            os.makedirs(os.path.join(src_fast, "bundle", "set_model"), exist_ok=True)
+            for top_fn in ("scorer.safetensors", "reviewer.safetensors", "router.safetensors"):
+                with open(os.path.join(src_fast, "bundle", top_fn), "w", encoding="utf-8") as f:
+                    f.write("{}")
+            for fname in (
+                "config.json",
+                "model.safetensors",
+                "retriever_config.json",
+                "sentencepiece.bpe.model",
+                "special_tokens_map.json",
+                "tokenizer.json",
+                "tokenizer_config.json",
+            ):
+                with open(os.path.join(src_fast, "bundle", "retriever", fname), "w", encoding="utf-8") as f:
+                    f.write("{}")
+            for fname in (
+                "config.json",
+                "model.safetensors",
+                "head.safetensors",
+                "set_model_config.json",
+                "special_tokens_map.json",
+                "tokenizer.json",
+                "tokenizer_config.json",
+                "done.json",
+            ):
+                with open(os.path.join(src_fast, "bundle", "set_model", fname), "w", encoding="utf-8") as f:
+                    f.write("{}")
+            with open(os.path.join(src_fast, "bundle", "manifest.json"), "w", encoding="utf-8") as f:
+                json.dump(
+                    {
+                        "schema": "funder-fast-v1",
+                        "records_sha256": "abc123",
+                        "primary_seed": 1363,
+                        "calibration_fold0": {"calibration": {"a": 0.566, "b": -0.403}},
+                        "sha256": {},
+                    },
+                    f,
+                )
+            with open(os.path.join(src_fast, "fit_summary.json"), "w", encoding="utf-8") as f:
+                json.dump({"bundle_dir": "/tmp/work/fast_out/bundle", "schema": "funder-fast-v1"}, f)
+            with open(os.path.join(src_fast, "fast_fit.log"), "w", encoding="utf-8") as f:
+                f.write("[step1] loaded /tmp/work/dataset/data/splits\n")
+            with open(os.path.join(src_fast, "final_evaluation_scorecard_fast.json"), "w", encoding="utf-8") as f:
+                json.dump({"model_dir": "/tmp/work/fast_out/bundle", "by_split": {}}, f)
+            with open(os.path.join(src_fast, "final_evaluation_scorecard_fast_int8.json"), "w", encoding="utf-8") as f:
+                json.dump({"model_dir": "/tmp/work/fast_out/bundle", "by_split": {}}, f)
+            with open(os.path.join(src_fast, "compare_full_vs_fast.json"), "w", encoding="utf-8") as f:
+                json.dump({"predictions_dir_a": "/tmp/work/preds_full", "comparisons": {}}, f)
+            with open(os.path.join(src_fast, "benchmark_match_fast_report.json"), "w", encoding="utf-8") as f:
+                json.dump({"inputs": {"records": "/tmp/work/dataset/data/ror_records", "fast_model": "/tmp/work/fast_out/bundle"}}, f)
+            raw_with_fast = phm.copy.deepcopy(raw)
+            raw_with_fast["metadata"]["prediction_metadata"]["fast_model"] = "/tmp/work/fast_out/bundle"
+            with open(os.path.join(src_fast, "wild_400_scorecard_full_and_fast.json"), "w", encoding="utf-8") as f:
+                json.dump(raw_with_fast, f)
+
+            repo_fast = os.path.join(tmp, "repo_fast")
+            phm.stage_fast_model(tmp, src_fast, repo_fast, cards_path)
+            for rel in (
+                "manifest.json",
+                "scorer.safetensors",
+                "reviewer.safetensors",
+                "router.safetensors",
+                "retriever/modules.json",
+                "retriever/1_Pooling/config.json",
+                "set_model/model.safetensors",
+                "ror_v2_16/ror_cards.jsonl.gz",
+                "logs/fit_summary.json",
+                "logs/fast_fit.log",
+                "evaluation/final_evaluation_scorecard.json",
+                "evaluation/final_evaluation_scorecard_int8.json",
+                "evaluation/compare_full_vs_fast.json",
+                "evaluation/benchmark_match_fast.json",
+                "evaluation/wild_400_scorecard.json",
+                "README.md",
+            ):
+                self.assertTrue(os.path.isfile(os.path.join(repo_fast, rel)), f"Missing {rel}")
+            self.assertFalse(os.path.exists(os.path.join(repo_fast, "set_model", "done.json")))
+            from funder_set_point.fast_bundle import verify_fast_bundle
+            verified_m = verify_fast_bundle(repo_fast)
+            self.assertEqual(verified_m["schema"], "funder-fast-v1")
+            for check_rel in (
+                "logs/fit_summary.json",
+                "logs/fast_fit.log",
+                "evaluation/final_evaluation_scorecard.json",
+                "evaluation/compare_full_vs_fast.json",
+                "evaluation/benchmark_match_fast.json",
+                "evaluation/wild_400_scorecard.json",
+            ):
+                txt = open(os.path.join(repo_fast, check_rel), encoding="utf-8").read()
+                self.assertNotIn("/tmp/", txt)
+                self.assertNotIn("/Users/", txt)
 
         fake_hf = types.ModuleType("huggingface_hub")
         fake_api = mock.MagicMock()
@@ -1019,6 +1116,8 @@ class TestHubLoaderAndPublisher(unittest.TestCase):
                     bg_release.wait(timeout=10.0)
                     return orig_solve(self_fm, plan, abort_event=abort_event)
 
+                t_abort: list[float | None] = [None]
+
                 class _FailingSetMatcher:
                     @classmethod
                     def from_pretrained(cls, *_a, **_kw):
@@ -1026,6 +1125,7 @@ class TestHubLoaderAndPublisher(unittest.TestCase):
 
                     def predict(self, pairs, batch_size=32, batch_tokens=65536):
                         bg_entered.wait(timeout=2.0)
+                        t_abort[0] = time.perf_counter()
                         raise RuntimeError("CUDA OOM")
 
                 in_abort = os.path.join(tmp, "abort_in.txt")
@@ -1038,7 +1138,6 @@ class TestHubLoaderAndPublisher(unittest.TestCase):
                         mock.patch.object(match, "SetMatcher", _FailingSetMatcher),
                         mock.patch.object(match.FunderMatcher, "_solve_lex_tasks", _blocking_solve),
                     ):
-                        t_start = time.perf_counter()
                         with self.assertRaisesRegex(RuntimeError, "CUDA OOM"):
                             match.main(
                                 [
@@ -1061,8 +1160,8 @@ class TestHubLoaderAndPublisher(unittest.TestCase):
                                     "2",
                                 ]
                             )
-                        elapsed = time.perf_counter() - t_start
-                        self.assertLess(elapsed, 2.0)
+                        self.assertIsNotNone(t_abort[0])
+                        self.assertLess(time.perf_counter() - t_abort[0], 2.0)
                 finally:
                     bg_release.set()
 

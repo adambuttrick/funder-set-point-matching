@@ -138,8 +138,17 @@ src/funder_set_point/
   candidates.py         lexical window index, acronyms, schemes, grant prefixes, lookups
   serialize.py          deterministic Mode 1 to Mode 5 query serializer
   stage1_retriever.py   phase 3: multilingual-e5-base mining, training, evaluation, caching
+  dense_retriever.py    unpadded FlashAttention-2 E5 retriever and fast vector cache check
   stage2_set_model.py   phase 4: mmBERT-base Stage 2A, 5-fold CV, audit, Platt scaling, Stage 2B
+  fast_encoder.py       single-pass E5 slot, token, and Layer-8 contextual encoder
+  fast_features.py      88-feature token-overlap, ROR graph, and query-parsed provenance extractor
+  fast_scorer.py        Layer-8 token-alignment interaction scorer and disagreement gate
+  fast_router.py        safety-routed shortlist builder and reviewer weight overlay
+  fast_bundle.py        funder-fast-v1 bundle verifier, projected caches, and FunderFastEngine
+  fast_fit.py           memory-safe 1x H200 fast bundle and dual Platt trainer
+  fast_fit_data.py      Stage 2A teacher distillation and Stage 2B shortlist builder
   match.py              end-to-end chunked matcher CLI and FunderMatcher Python API
+  match_io.py           streaming reader, chunk deduplicator, and atomic resume writer
   hub_set_model.py      standalone Hugging Face Hub SetMatcher and format_query loader
   evaluate_scorecard.py stratified scorecard, mode deltas, and stress slice evaluation
   compare_models.py     paired exact McNemar test and cluster bootstrap comparison
@@ -190,7 +199,7 @@ These steps match funder strings or structured works using the released models. 
        --record-vectors ror_vectors.pt --out answers.jsonl
    ```
 
-   Each output row has the schema `{"id": ..., "ror_ids": [...], "p": [...]}`.
+   Each output row has the schema `{"id": ..., "ror_ids": [...], "p": [...]}`. Pass `--fast` with `--fast-cache fast_cache.safetensors` to use the shortlist bundle [funder-set-point-fast](https://huggingface.co/adambuttrick/funder-set-point-fast) for higher throughput.
 
 3. Score candidate pairs directly in Python with the standalone Hub wrapper:
 
@@ -233,6 +242,7 @@ Training has four phases. Each phase consumes artifacts from earlier phases. The
 | [funder-set-point-matching-train-validation-test](https://huggingface.co/datasets/adambuttrick/funder-set-point-matching-train-validation-test) | ROR v2.16 records, lookup tables, lineage-sealed train/val/test/unseen splits, teacher judgments, synthetic pools, and evaluation benchmarks |
 | [funder-set-point-retriever-e5-base](https://huggingface.co/adambuttrick/funder-set-point-retriever-e5-base) | Stage 1 dense retriever weights, `ror_v2_16/ror_vectors.pt`, compact ROR cards, and retrieval evaluation results |
 | [funder-set-point-set-model-mmbert-base](https://huggingface.co/adambuttrick/funder-set-point-set-model-mmbert-base) | Stage 2 set model weights, fp32 linear head, standalone `set_model.py`, compact ROR cards, Platt parameters, and evaluation scorecards |
+| [funder-set-point-fast](https://huggingface.co/adambuttrick/funder-set-point-fast) | Opt-in `--fast` shortlist bundle combining Stage 1 E5 weights, Layer-8 interaction scorer, safety router, overlaid shortlist reviewer, dual Platt calibration, and evaluation scorecards |
 
 ## Licenses of the parts
 

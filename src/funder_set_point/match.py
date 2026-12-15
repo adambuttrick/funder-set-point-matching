@@ -11,8 +11,9 @@ Modes:
   candidates  Writes `{id, query, candidates}`: dense top `--dense-k`, merged with lexical/heuristic
               candidates up to `--cap`, in a fixed random order for each query.
   answer      Reads candidate rows (`--input`) and writes `{id, ror_ids, p}` for candidates with `p >= threshold`.
-  run         Generates candidates, then runs the set model.
+  run         Generates candidates, then runs the set model (or `--fast` engine when opted in).
   retriever   Builds or verifies `--record-vectors` atomically and exits without loading the set model.
+  fast-cache  Builds or verifies a projected `--fast-cache` file and exits without loading the reviewer.
 
 `--input` accepts `.txt`/`.txt.gz` (one funder string per line), flat or structured query `.jsonl`/`.jsonl.gz`,
 or canonical work-record `.jsonl`/`.jsonl.gz` (`{record_id, assertions: [...]}`). Input streams in
@@ -34,51 +35,25 @@ import threading
 import time
 import uuid
 
-from funder_set_point.data_loader import (
-    ModeIsolatedCandidateGenerator,
-    load_all_blocked_fundref_ids,
-    sanitize_record_for_mode,
-)
+from funder_set_point.data_loader import ModeIsolatedCandidateGenerator, load_all_blocked_fundref_ids, sanitize_record_for_mode
 from funder_set_point.dense_retriever import (
-    _DenseRetriever,
-    _atomic_torch_save,
-    _load_retriever_config,
-    _sha256_file,
-    _weights_sha256,
+    _DenseRetriever, _atomic_torch_save, _load_retriever_config, _sha256_file, _weights_sha256, verify_vectors_fast,
 )
-from funder_set_point.hub_set_model import SetMatcher, format_query
+from funder_set_point.hub_set_model import SetMatcher, format_query, is_bare_mode1_query
 from funder_set_point.match_io import (
-    BoundedDedupCache,
-    NormItem,
-    QueryLRU,
-    _AsyncChunkWriter,
-    _CanonicalNormItem,
-    _STRUCTURED_QUERY_FIELDS,
-    _SkipKeysView,
-    _TARGET_SECTION_RE,
-    _build_card_texts,
-    _cache_key,
-    _chunks,
-    _complete_rows,
-    _dumps_line,
-    _extract_target_name,
-    _iter_input_items,
-    _iter_jsonl_rows,
-    _load_raw_records,
-    _load_records_for_answer,
-    _normalize_item,
-    _open_text,
-    _orjson,
-    _structured_row_to_record,
-    _write_chunk_sync,
-    answer_row,
-    order_candidates,
-    unique,
+    BoundedDedupCache, NormItem, QueryLRU, _AsyncChunkWriter, _CanonicalNormItem, _STRUCTURED_QUERY_FIELDS,
+    _SkipKeysView, _TARGET_SECTION_RE, _build_card_texts, _cache_key, _chunks, _complete_rows, _dumps_line,
+    _extract_target_name, _iter_input_items, _iter_jsonl_rows, _load_raw_records, _load_records_for_answer,
+    _normalize_item, _open_text, _orjson, _structured_row_to_record, _write_chunk_sync, answer_row,
+    order_candidates, unique,
 )
 from funder_set_point.records import default_root_dir, resolve_ror
 
 DEFAULT_RETRIEVER_REPO = "adambuttrick/funder-set-point-retriever-e5-base"
 DEFAULT_SET_MODEL_REPO = "adambuttrick/funder-set-point-set-model-mmbert-base"
+DEFAULT_FAST_MODEL = "adambuttrick/funder-set-point-fast"
+_FAST_ENCODE_SUBBATCH = 4096
+_MATCH_INPUT_CHUNK = 16384
 
 _FORK_CAND_GENS: dict[str, ModeIsolatedCandidateGenerator] = {}
 _FORK_FREEZE_LOCK = threading.Lock()
@@ -157,6 +132,7 @@ def _init_lex_worker(
             root_dir=root_dir, blocked_fundrefs=blocked_fundrefs,
             records_dir=records_dir, lookups_dir=lookups_dir,
         )
+        _WORKER_CAND_GEN.gen.blocked_fundrefs = blocked_fundrefs
     _WORKER_TWO_PHASE = _supports_two_phase(_WORKER_CAND_GEN)
 
 
@@ -189,24 +165,40 @@ def _run_lex_tail_worker(
     )
 
 
+class _FastRetrieverProxy:
+    """Thin view exposing `.device` and `.search(texts, k)` over `FunderFastEngine` without duplicate weights."""
+
+    def __init__(self, engine, batch_size: int):
+        self._engine = engine
+        self.batch_size = int(batch_size)
+        self.device = engine.index.device
+
+    def search(self, texts: list[str], k: int = 32) -> list[list[str]]:
+        if not texts:
+            return []
+        if len(texts) <= _FAST_ENCODE_SUBBATCH:
+            _, hits = self._engine.encode_and_retrieve(texts, k=k, batch_size=self.batch_size)
+            return hits
+        hits: list[list[str]] = []
+        for s in range(0, len(texts), _FAST_ENCODE_SUBBATCH):
+            q_enc, sub_hits = self._engine.encode_and_retrieve(
+                texts[s : s + _FAST_ENCODE_SUBBATCH], k=k, batch_size=self.batch_size
+            )
+            del q_enc
+            hits.extend(sub_hits)
+        return hits
+
+
 class FunderMatcher:
     """End-to-end funder-to-ROR matcher combining Stage 1 dense + lexical retrieval with the Stage 2 set model."""
 
     def __init__(
-        self,
-        records_dir: str | None = None,
-        retriever: str | None = DEFAULT_RETRIEVER_REPO,
-        set_model: str | None = DEFAULT_SET_MODEL_REPO,
-        lookups_dir: str | None = None,
-        record_vectors: str | None = None,
-        device: str | None = None,
-        dense_k: int = 32,
-        cap: int = 48,
-        seed: int = 1363,
-        retriever_batch_size: int = 512,
-        workers: int = 1,
-        blocked_fundrefs: frozenset[str] | None = None,
-        **set_model_kw,
+        self, records_dir: str | None = None, retriever: str | None = DEFAULT_RETRIEVER_REPO,
+        set_model: str | None = DEFAULT_SET_MODEL_REPO, lookups_dir: str | None = None,
+        record_vectors: str | None = None, device: str | None = None, dense_k: int = 32, cap: int = 48,
+        seed: int = 1363, retriever_batch_size: int = 512, workers: int = 1,
+        blocked_fundrefs: frozenset[str] | None = None, fast: bool = False, fast_model: str | None = None,
+        fast_cache: str | None = None, quantize_index: bool = False, **set_model_kw,
     ):
         if workers < 1:
             raise ValueError(f"workers must be >= 1, got {workers}")
@@ -216,6 +208,9 @@ class FunderMatcher:
         self.dense_k = dense_k
         self.cap = cap
         self.seed = seed
+        self.retriever_batch_size = int(retriever_batch_size)
+        self.fast = bool(fast or fast_model)
+        self.fast_engine = None
         self._workers = workers
         self._lex_pool = None
         self._fork_gen_key = None
@@ -230,6 +225,7 @@ class FunderMatcher:
             root_dir=root, blocked_fundrefs=self.blocked_fundrefs,
             records_dir=self.records_dir, lookups_dir=lookups_dir,
         )
+        self.cand_gen.gen.blocked_fundrefs = self.blocked_fundrefs
 
         # Create the lexical multiprocessing pool before initializing CUDA models so Linux can fork CoW.
         try:
@@ -250,22 +246,35 @@ class FunderMatcher:
                     ),
                 )
 
-            self.card_texts = (
-                _build_card_texts(self.cand_gen.gen.records, self.blocked_fundrefs) if set_model else None
-            )
-            self.retriever = (
-                _DenseRetriever(
-                    retriever, self.cand_gen.gen.records, self.records_dir, self.card_texts,
-                    device=device, batch_size=retriever_batch_size, vectors_path=record_vectors,
+            if self.fast:
+                from funder_set_point.fast_bundle import FunderFastEngine
+
+                compile_reviewer = bool(set_model_kw.pop("compile", set_model_kw.pop("compile_model", True)))
+                self.card_texts = _build_card_texts(self.cand_gen.gen.records, self.blocked_fundrefs)
+                self.fast_engine = FunderFastEngine.from_pretrained(
+                    fast_model or DEFAULT_FAST_MODEL, records=self.cand_gen.gen.records, records_dir=self.records_dir,
+                    card_texts=self.card_texts, gen=self.cand_gen.gen, device=device, fast_cache=fast_cache,
+                    quantize_index=quantize_index, compile_reviewer=compile_reviewer,
                 )
-                if retriever
-                else None
-            )
-            self.set_model = (
-                SetMatcher.from_pretrained(set_model, self.card_texts, device=device, **set_model_kw)
-                if set_model
-                else None
-            )
+                self.retriever = _FastRetrieverProxy(self.fast_engine, self.retriever_batch_size)
+                self.set_model = self.fast_engine.reviewer
+            else:
+                self.card_texts = (
+                    _build_card_texts(self.cand_gen.gen.records, self.blocked_fundrefs) if set_model else None
+                )
+                self.retriever = (
+                    _DenseRetriever(
+                        retriever, self.cand_gen.gen.records, self.records_dir, self.card_texts,
+                        device=device, batch_size=retriever_batch_size, vectors_path=record_vectors,
+                    )
+                    if retriever
+                    else None
+                )
+                self.set_model = (
+                    SetMatcher.from_pretrained(set_model, self.card_texts, device=device, **set_model_kw)
+                    if set_model
+                    else None
+                )
         except BaseException:
             self.close(terminate=True)
             raise
@@ -465,28 +474,50 @@ class FunderMatcher:
             merged_lex[t_idx] = full_ids
         return merged_lex
 
+    def _run_dense_for_plan(self, plan: dict) -> list[list[str]]:
+        uniq_q = plan["uniq_q"]
+        if self.fast_engine is not None:
+            if not uniq_q:
+                query_enc, dense_hits = None, []
+            elif len(uniq_q) <= _FAST_ENCODE_SUBBATCH:
+                query_enc, dense_hits = self.fast_engine.encode_and_retrieve(
+                    uniq_q, k=self.dense_k, batch_size=self.retriever_batch_size
+                )
+            else:
+                query_enc, dense_hits = None, []
+                for s in range(0, len(uniq_q), _FAST_ENCODE_SUBBATCH):
+                    sub_enc, sub_hits = self.fast_engine.encode_and_retrieve(
+                        uniq_q[s : s + _FAST_ENCODE_SUBBATCH], k=self.dense_k, batch_size=self.retriever_batch_size
+                    )
+                    del sub_enc
+                    dense_hits.extend(sub_hits)
+            plan["fast_query_enc"] = query_enc
+            plan["fast_dense_hits"] = dense_hits
+            return dense_hits
+        return self.retriever.search(uniq_q, self.dense_k) if self.retriever and uniq_q else [[] for _ in uniq_q]
+
     def _finish_candidate_plan_unique(
         self,
         plan: dict,
         lex_by_task: list[list[str]] | None = None,
         dense_hits: list[list[str]] | None = None,
     ) -> list[list[str]]:
-        uniq_q = plan["uniq_q"]
         if dense_hits is None:
-            dense_hits = (
-                self.retriever.search(uniq_q, self.dense_k)
-                if self.retriever and uniq_q
-                else [[] for _ in uniq_q]
-            )
+            dense_hits = self._run_dense_for_plan(plan)
+        elif self.fast_engine is not None:
+            plan.setdefault("fast_dense_hits", dense_hits)
         task_of_ukey = plan["task_of_ukey"]
         sanitized_items = plan["sanitized_items"]
         if lex_by_task is not None and bool(plan.get("two_phase", True)) and _supports_two_phase(self.cand_gen):
             lex_by_task = self._resolve_tail_deficits(sanitized_items, task_of_ukey, lex_by_task, dense_hits)
 
         cands_uniq: list[list[str]] = []
+        dense_top32_uniq: list[list[str]] | None = [] if self.fast_engine is not None else None
         for u_idx, item in enumerate(sanitized_items):
             if item is None:
                 cands_uniq.append([])
+                if dense_top32_uniq is not None:
+                    dense_top32_uniq.append([])
                 continue
             _, compact_rec, san_idx, mode, q_text, qi, q_canon = item
             lex_ids = lex_by_task[task_of_ukey[u_idx]] if lex_by_task is not None else None
@@ -497,6 +528,10 @@ class FunderMatcher:
                 sanitized=(compact_rec, san_idx), lex_ror_ids=lex_ids,
             )
             cands_uniq.append(merged)
+            if dense_top32_uniq is not None:
+                dense_top32_uniq.append(dense_hits[qi])
+        if dense_top32_uniq is not None:
+            plan["dense_top32_uniq"] = dense_top32_uniq
         return cands_uniq
 
     def _finish_candidate_plan(
@@ -515,12 +550,7 @@ class FunderMatcher:
             if self._lex_pool is not None and tasks
             else None
         )
-        uniq_q = plan["uniq_q"]
-        dense_hits = (
-            self.retriever.search(uniq_q, self.dense_k)
-            if self.retriever and uniq_q
-            else [[] for _ in uniq_q]
-        )
+        dense_hits = self._run_dense_for_plan(plan)
         lex_by_task = lex_async.get() if lex_async is not None else None
         return self._finish_candidate_plan_unique(plan, lex_by_task=lex_by_task, dense_hits=dense_hits)
 
@@ -551,12 +581,58 @@ class FunderMatcher:
         if active_ukeys is None:
             active_ukeys = [u_idx for u_idx, item in enumerate(sanitized_items) if item is not None]
         if active_ukeys:
-            active_pairs = [(sanitized_items[u_idx][4], tuple(cands_uniq[u_idx])) for u_idx in active_ukeys]
-            uniq_pairs, pair_at = unique(active_pairs)
-            raw_preds = self.set_model.predict([(q, list(c)) for q, c in uniq_pairs], batch_size, batch_tokens)
-            rounded = [[(rid, round(float(p), 4)) for rid, p in row] for row in raw_preds]
-            for pos_a, u_idx in enumerate(active_ukeys):
-                pred_by_ukey[u_idx] = rounded[pair_at[pos_a]]
+            if self.fast_engine is not None:
+                import torch
+                from funder_set_point.fast_features import parse_serialized_query
+
+                dense_uniq, fast_dense = plan.get("dense_top32_uniq"), plan.get("fast_dense_hits") or []
+                active_specs = []
+                for u_idx in active_ukeys:
+                    item = sanitized_items[u_idx]
+                    mode_raw, q_text, qi, q_canon = item[3], item[4], item[5], item[6]
+                    # Preformatted strings normalize with mode="funder_string"; infer real mode from tags (including nameless scheme/award).
+                    if mode_raw == "funder_string" and (not q_canon or not is_bare_mode1_query(q_text)):
+                        eff_mode = parse_serialized_query(q_text, mode=None).mode
+                    else:
+                        eff_mode = mode_raw
+                    d32 = dense_uniq[u_idx] if dense_uniq is not None else (fast_dense[qi] if qi < len(fast_dense) else [])
+                    active_specs.append((q_text, eff_mode, qi, tuple(d32), tuple(cands_uniq[u_idx])))
+                uniq_specs, spec_at = unique(active_specs)
+                q_enc_all = plan.get("fast_query_enc")
+                raw_fast = []
+                for s in range(0, len(uniq_specs), _FAST_ENCODE_SUBBATCH):
+                    sub_specs = uniq_specs[s : s + _FAST_ENCODE_SUBBATCH]
+                    sub_enc = None
+                    if q_enc_all is not None:
+                        sub_qi = [sp[2] for sp in sub_specs]
+                        if s == 0 and len(sub_specs) == len(uniq_specs) and sub_qi == list(range(len(plan["uniq_q"]))):
+                            sub_enc = q_enc_all
+                        else:
+                            sub_enc = {
+                                k: v.index_select(0, torch.as_tensor(sub_qi, dtype=torch.long, device=v.device))
+                                for k, v in q_enc_all.items()
+                            }
+                    raw_fast.extend(
+                        self.fast_engine.score_precomputed_pools(
+                            [sp[0] for sp in sub_specs], [list(sp[3]) for sp in sub_specs], [list(sp[4]) for sp in sub_specs],
+                            [sp[1] for sp in sub_specs], query_enc=sub_enc, batch_size=batch_size, batch_tokens=batch_tokens,
+                            return_full_48=False, seed=self.seed,
+                        )
+                    )
+                    del sub_enc
+                rounded = [
+                    [(rid, round(float(p), 4)) for rid, p in zip(row["ror_ids"], row["probabilities"], strict=True)]
+                    for row in raw_fast
+                ]
+                for pos_a, u_idx in enumerate(active_ukeys):
+                    pred_by_ukey[u_idx] = rounded[spec_at[pos_a]]
+            else:
+                active_pairs = [(sanitized_items[u_idx][4], tuple(cands_uniq[u_idx])) for u_idx in active_ukeys]
+                uniq_pairs, pair_at = unique(active_pairs)
+                raw_preds = self.set_model.predict([(q, list(c)) for q, c in uniq_pairs], batch_size, batch_tokens)
+                rounded = [[(rid, round(float(p), 4)) for rid, p in row] for row in raw_preds]
+                for pos_a, u_idx in enumerate(active_ukeys):
+                    pred_by_ukey[u_idx] = rounded[pair_at[pos_a]]
         return pred_by_ukey
 
     def candidates(self, inputs) -> list[list[str]]:
@@ -571,15 +647,25 @@ class FunderMatcher:
         """Return `[(ror_id, p), ...]` (with `p` rounded to 4 decimals) for each input item."""
         if self.set_model is None:
             raise RuntimeError("FunderMatcher initialized with set_model=None cannot run match()")
-        norm_items = []
-        for idx, item in enumerate(inputs):
-            norm_items.extend(_normalize_item(item, idx, self.blocked_fundrefs))
-        if not norm_items:
-            return []
-        plan = self._build_candidate_plan(norm_items)
-        cands_uniq = self._run_plan_to_unique_candidates(plan)
-        pred_by_ukey = self._score_unique_candidates(plan, cands_uniq, batch_size, batch_tokens)
-        return [pred_by_ukey[i] for i in plan["key_at"]]
+        out: list[list[tuple[str, float]]] = []
+        it = iter(inputs)
+        idx = 0
+        while True:
+            block = list(itertools.islice(it, _MATCH_INPUT_CHUNK))
+            if not block:
+                break
+            norm_items = []
+            for item in block:
+                norm_items.extend(_normalize_item(item, idx, self.blocked_fundrefs))
+                idx += 1
+            if not norm_items:
+                continue
+            plan = self._build_candidate_plan(norm_items)
+            cands_uniq = self._run_plan_to_unique_candidates(plan)
+            pred_by_ukey = self._score_unique_candidates(plan, cands_uniq, batch_size, batch_tokens)
+            plan.pop("fast_query_enc", None)
+            out.extend(pred_by_ukey[i] for i in plan["key_at"])
+        return out
 
 
 Matcher = FunderMatcher
@@ -588,7 +674,7 @@ Matcher = FunderMatcher
 def build_parser() -> argparse.ArgumentParser:
     root = default_root_dir()
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    ap.add_argument("mode", choices=["candidates", "answer", "run", "retriever"])
+    ap.add_argument("mode", choices=["candidates", "answer", "run", "retriever", "fast-cache"])
     ap.add_argument("--input", default=None, help=".txt(.gz) or .jsonl(.gz) input queries or candidate rows")
     ap.add_argument("--out", default=None, help="Output .jsonl or .jsonl.gz path")
     ap.add_argument("--records", default=os.path.join(root, "data", "ror_records"), help="Path to ROR records directory")
@@ -596,6 +682,10 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--retriever", default=DEFAULT_RETRIEVER_REPO, help="Retriever folder or Hub repository")
     ap.add_argument("--set-model", default=DEFAULT_SET_MODEL_REPO, help="Set model folder or Hub repository")
     ap.add_argument("--record-vectors", default=None, help="File caching retriever record vectors between runs")
+    ap.add_argument("--fast", action="store_true", help="Enable opt-in fast inference engine")
+    ap.add_argument("--fast-model", default=None, help="Fast bundle folder or Hub repository (implies --fast)")
+    ap.add_argument("--fast-cache", default=None, help="Projected fast index safetensors cache path")
+    ap.add_argument("--quantize-index", action="store_true", help="Store and load projected fast cache in int8")
     ap.add_argument("--dedup-cache", type=int, default=200000, help="Bounded LRU cache of distinct queries (0 disables)")
     ap.add_argument("--text-field", default="text")
     ap.add_argument("--id-field", default="id")
@@ -643,6 +733,7 @@ def _prepare_matcher_stream(a, done: int):
 
 
 def _matcher_kwargs(a, blocked: frozenset[str], *, with_set_model: bool) -> dict:
+    is_fast = bool(getattr(a, "fast", False) or getattr(a, "fast_model", None))
     kw = dict(
         records_dir=a.records, retriever=a.retriever,
         set_model=a.set_model if with_set_model else None,
@@ -650,14 +741,41 @@ def _matcher_kwargs(a, blocked: frozenset[str], *, with_set_model: bool) -> dict
         dense_k=a.dense_k, cap=a.cap, seed=a.seed,
         retriever_batch_size=a.retriever_batch_size, workers=a.workers,
         blocked_fundrefs=blocked,
+        fast=is_fast, fast_model=getattr(a, "fast_model", None),
+        fast_cache=getattr(a, "fast_cache", None),
+        quantize_index=bool(getattr(a, "quantize_index", False)),
     )
-    if with_set_model:
+    if with_set_model or is_fast:
         kw["compile"] = not a.no_compile
     return kw
 
 
+def _cmd_fast_cache(a) -> int:
+    from funder_set_point.fast_bundle import ensure_fast_cache
+
+    t0 = time.perf_counter()
+    built = ensure_fast_cache(
+        a.fast_model or DEFAULT_FAST_MODEL, a.records, a.fast_cache,
+        quantize_index=a.quantize_index, device=a.device,
+    )
+    status = "built" if built else "warm-hit"
+    print(
+        f"fast cache ready ({status}): path={a.fast_cache} quantize={int(bool(a.quantize_index))} ({time.perf_counter() - t0:.2f} s)",
+        file=sys.stderr, flush=True,
+    )
+    return 0
+
+
 def _cmd_retriever(a) -> int:
     t0 = time.perf_counter()
+    fast_shape = verify_vectors_fast(a.record_vectors, a.retriever, a.records)
+    if fast_shape is not None:
+        print(
+            f"retriever vectors ready: shape={fast_shape} path={a.record_vectors} ({time.perf_counter() - t0:.2f} s)",
+            file=sys.stderr,
+            flush=True,
+        )
+        return 0
     records = _load_raw_records(a.records)
     ret = _DenseRetriever(
         a.retriever, records, a.records, None,
@@ -793,6 +911,7 @@ def _cmd_run(a, done: int) -> int:
                     plan, cands_uniq, a.batch_size, a.batch_tokens,
                     prefilled=chunk_hits, active_ukeys=active_ukeys,
                 )
+                plan.pop("fast_query_enc", None)
                 out_rows = [answer_row(it[0], pred_by_ukey[i]) for it, i in zip(part, plan["key_at"])]
                 writer.submit(out_rows, len(part), t0)
 
@@ -837,7 +956,14 @@ def main(argv: list[str] | None = None) -> int:
         if not a.record_vectors:
             ap.error("retriever mode needs --record-vectors")
         return _cmd_retriever(a)
+    if a.mode == "fast-cache":
+        if not a.fast_cache:
+            ap.error("fast-cache mode needs --fast-cache")
+        return _cmd_fast_cache(a)
 
+    is_fast = bool(a.fast or a.fast_model)
+    if a.mode in ("answer", "candidates") and is_fast:
+        ap.error(f"--fast is only supported with run mode (got {a.mode})")
     if not a.input:
         ap.error(f"{a.mode} needs --input")
     if not a.out:
@@ -846,9 +972,9 @@ def main(argv: list[str] | None = None) -> int:
         raise SystemExit(f"{a.out} exists (--resume continues it)")
     if a.resume and a.out.endswith(".gz"):
         ap.error("--resume needs an --out that is not gzip")
-    if a.mode != "answer" and not a.retriever:
+    if not is_fast and a.mode != "answer" and not a.retriever:
         ap.error("candidates and run need --retriever")
-    if a.mode != "candidates" and not a.set_model:
+    if not is_fast and a.mode != "candidates" and not a.set_model:
         ap.error("answer and run need --set-model")
 
     done = _complete_rows(a.out) if a.resume else 0

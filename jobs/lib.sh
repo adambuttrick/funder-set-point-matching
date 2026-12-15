@@ -63,18 +63,55 @@ describe_job() {
 }
 
 stage_dataset_to_local() {
+    local stage_mode=${STAGE_MODE:-full}
+    if [ "$stage_mode" != "full" ] && [ "$stage_mode" != "inference" ]; then
+        die "STAGE_MODE must be full or inference (got $stage_mode)"
+    fi
+
     if [ "$STAGE_LOCAL" = 0 ]; then
         ROOT_DIR=${ROOT_DIR:-$DATASET_DIR}
         export ROOT_DIR
-        need \
-            "$ROOT_DIR/data/ror_records/records.jsonl.gz" \
-            "$ROOT_DIR/data/splits/ror_strata_metadata.json.gz"
-        log "using dataset directly at $ROOT_DIR"
+        if [ "$stage_mode" = "inference" ]; then
+            need "$ROOT_DIR/data/ror_records/records.jsonl.gz"
+            log "using dataset directly at $ROOT_DIR (mode=inference)"
+        else
+            need \
+                "$ROOT_DIR/data/ror_records/records.jsonl.gz" \
+                "$ROOT_DIR/data/splits/ror_strata_metadata.json.gz"
+            log "using dataset directly at $ROOT_DIR"
+        fi
         return 0
     fi
 
     ROOT_DIR=${ROOT_DIR:-$WORK/dataset}
     export ROOT_DIR
+
+    if [ "$stage_mode" = "inference" ]; then
+        if { [ -e "$ROOT_DIR/data/.staged" ] || [ -e "$ROOT_DIR/data/.staged_inference" ]; } \
+            && [ -e "$ROOT_DIR/data/ror_records/records.jsonl.gz" ]; then
+            log "inference dataset already staged at $ROOT_DIR/data"
+            return 0
+        fi
+        if [ -d "$DATASET_DIR/data" ]; then
+            need "$DATASET_DIR/data/ror_records/records.jsonl.gz"
+            mkdir -p "$ROOT_DIR/data"
+            rm -f "$ROOT_DIR/data/.staged_inference"
+            log "staging inference dataset from $DATASET_DIR/data to $ROOT_DIR/data"
+            rm -rf "$ROOT_DIR/data/.ror_records.tmp" "$ROOT_DIR/data/.lookups.tmp"
+            cp -r "$DATASET_DIR/data/ror_records" "$ROOT_DIR/data/.ror_records.tmp"
+            rm -rf "$ROOT_DIR/data/ror_records"
+            mv "$ROOT_DIR/data/.ror_records.tmp" "$ROOT_DIR/data/ror_records"
+            if [ -d "$DATASET_DIR/data/lookups" ]; then
+                cp -r "$DATASET_DIR/data/lookups" "$ROOT_DIR/data/.lookups.tmp"
+                rm -rf "$ROOT_DIR/data/lookups"
+                mv "$ROOT_DIR/data/.lookups.tmp" "$ROOT_DIR/data/lookups"
+            fi
+            sync || true
+            touch "$ROOT_DIR/data/.staged_inference"
+        fi
+        need "$ROOT_DIR/data/ror_records/records.jsonl.gz"
+        return 0
+    fi
 
     if [ ! -e "$ROOT_DIR/data/.staged" ]; then
         need \
@@ -279,7 +316,35 @@ PY
 
 run_preflight_tests() {
     if [ "${RUN_TESTS:-0}" = 1 ]; then
-        log "== pre-flight unittest suite"
-        (cd "$CODE" && run env -u ROOT_DIR -u RUN_DIR -u RUN_ID -u BUCKET_ROOT -u STAGE_LOCAL "$PY" -m unittest discover -s tests -v)
+        local unset_args=(
+            -u AUDIT_ARGS -u AUGMENT -u BASE_WEIGHT_SHARE -u BATCH_SIZE -u BUCKET -u BUCKET_ROOT
+            -u CACHE_FORMAT -u CANDIDATES_DIR -u CARD_MAX_TOKENS -u CLEANED_MANIFEST -u CODE
+            -u CONCURRENCY -u DATASET -u DATASET_DIR -u DEDUP_CACHE -u ENCODE_BATCH_SIZE -u EPOCHS
+            -u EVAL_ARGS -u EVAL_BATCH_SIZE -u EVAL_BATCH_TOKENS -u EVAL_BOOTSTRAP -u EVAL_OUT
+            -u EXTRA_TRAIN_ROWS -u EXTRA_WORKS_JSONL -u FAST -u FAST_ARGS -u FAST_CACHE -u FAST_MODEL
+            -u FAST_MODEL_DIR -u FAST_OUT -u FOLD -u FOLDS -u FORCE -u GRADIENT_CHECKPOINTING -u HF_BIN
+            -u IMAGE -u INIT_MODEL -u INPUT -u MASK_MENTIONS -u MATCH_ARGS -u MAX_TOKENS -u MODE
+            -u MODEL_DIR -u MODEL_REPO -u MODEL_REVISION -u NAMESPACE -u NUM_FOLDS -u OUT -u PARTITION
+            -u POS_WEIGHT -u PRETRAIN_ROWS -u PROCS_PER_GPU -u QUANTIZE_INDEX -u REBUILD_PRETRAIN
+            -u RETRIEVER -u RETRIEVER_BASE -u RETRIEVER_REPO -u RETRIEVER_REV -u ROOT_DIR -u RUN_DIR
+            -u RUN_EVAL -u RUN_ID -u RUN_SCORECARD -u RUN_TESTS -u RUN_WILD -u SCORE_ARGS -u SCORE_PY
+            -u SCORE_TIMEOUT -u SCORES_PATH -u SET_BASE -u SET_MODEL -u SET_MODEL_REPO -u SET_REV
+            -u SHARD -u SHARD_LIST -u SHARDS -u SKIP_IF_DONE -u STAGE_LOCAL -u STAGE_MODE
+            -u STAGE1_ARGS -u STAGE1_DIR -u STAGE2_BATCH_SIZE -u STAGE2_CARD_ID_DROPOUT
+            -u STAGE2_EPOCHS -u STAGE2_FOLD_ARGS -u STAGE2_LOG_EVERY -u STAGE2_LR -u STAGE2A_ARGS
+            -u STAGE2A_BATCH_SIZE -u STAGE2A_CARD_ID_DROPOUT -u STAGE2A_EPOCHS -u STAGE2A_LOG_EVERY
+            -u STAGE2A_LR -u STAGE2A_POS_WEIGHT -u STAGE2A_ROWS -u STAGE2A_WEIGHT_DECAY
+            -u STARTLUX_DECIDE -u STEPS_PER_EPOCH -u TRAIN_FINAL_ARGS -u UNDERLABEL_THRESH
+            -u UPSTREAM_ROOT -u UPSTREAM_STAGE1_DIR -u UPSTREAM_STAGE2_DIR -u UPSTREAM_STAGE2_ROOT
+            -u UPSTREAM_STAGE2A_DIR -u VECTORS -u VLLM_PORT -u VLLM_VENV -u VLLM_VERSION
+            -u WILD_ANNOTATIONS -u WILD_ARGS -u WILD_PERM1 -u WILD_WORKS -u WORK -u WORKERS
+        )
+        if "$PY" -c "import pytest" >/dev/null 2>&1; then
+            log "== pre-flight pytest suite"
+            (cd "$CODE" && run env "${unset_args[@]}" "$PY" -m pytest -q)
+        else
+            log "== pre-flight unittest suite"
+            (cd "$CODE" && run env "${unset_args[@]}" "$PY" -m unittest discover -s tests -v)
+        fi
     fi
 }

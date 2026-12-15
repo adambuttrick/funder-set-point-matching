@@ -10,6 +10,7 @@ This document explains how to run training, matching, teacher scoring, and evalu
 | `stage2a.sh` | Runs Stage 2A warmup pretraining | 1 x NVIDIA H200 |
 | `stage2_fold.sh` | Trains one Stage 2B cross-validation fold and writes out-of-fold Parquet logits | 1 x NVIDIA H200 |
 | `stage2_final.sh` | Runs Layer-3 out-of-fold audit, fits Platt calibration, and trains the final set model | 1 x NVIDIA H200 |
+| `fast_fit.sh` | Trains the interaction scorer, disagreement gate, and shortlist reviewer, then packages a verified `funder-fast-v1` bundle and projected caches | 1 x NVIDIA H200 |
 | `match.sh` | Matches a file of queries or works on one or more GPUs with `--resume` | 1+ GPU |
 | `evaluate.sh` | Runs `evaluate_scorecard` and `wild_eval` on a trained model and candidate directory | GPU |
 
@@ -55,7 +56,13 @@ Pass step options with `-e NAME=value`:
 | `FORCE` | `0` | Set `1` to rerun sub-stages even when `done.json` exists |
 | `RETRIEVER` | `adambuttrick/funder-set-point-retriever-e5-base` | Retriever path or Hub ID for `match` |
 | `SET_MODEL` | `adambuttrick/funder-set-point-set-model-mmbert-base` | Set model path or Hub ID for `match` |
-| `VECTORS` | `$BUCKET_ROOT/index/ror_vectors.pt` | Cached Stage 1 ROR record vectors for `match` |
+| `VECTORS` | `$BUCKET_ROOT/index/ror_vectors.pt` | Cached Stage 1 ROR record vectors for full-mode `match` |
+| `FAST` | `0` | Set `1` in `match.sh` to enable opt-in `--fast` mode. Implied when `FAST_MODEL` is non-empty |
+| `FAST_MODEL` | none | Fast bundle path or Hub ID for `match.sh`. Defaults to `adambuttrick/funder-set-point-fast` when `FAST=1` |
+| `FAST_CACHE` | `$BUCKET_ROOT/index/fast_cache.safetensors` in `match.sh`, `$WORK/fast_cache.safetensors` in `evaluate.sh` | Projected fast cache `.safetensors` path for `match.sh` or `evaluate.sh`. Defaults to `fast_cache_int8.safetensors` in `match.sh` when `QUANTIZE_INDEX=1`, and defaults to local NVMe in `evaluate.sh` when `FAST_MODEL_DIR` is set so `wild_eval infer` reuses the cache built by `evaluate_scorecard` |
+| `QUANTIZE_INDEX` | `0` | Set `1` to pass `--quantize-index` for int8 projected cache storage in `match.sh` or `evaluate.sh` |
+| `FAST_MODEL_DIR` | none | Fast bundle local directory or Hub repository ID for `evaluate.sh`. Copies local directories to scratch or passes Hub repo IDs directly as `--fast-model` to `evaluate_scorecard` and `wild_eval infer` |
+| `STAGE_MODE` | `full` in training and evaluation, `inference` in `match.sh` | Dataset staging scope for `stage_dataset_to_local`. `inference` copies only `data/ror_records` and `data/lookups` without copying split or pretraining files |
 | `INPUT` | none | Input `.txt`, `.jsonl`, or `.jsonl.gz` path for `match` |
 | `OUT` | none | Output `.jsonl` path for `match` |
 | `PROCS_PER_GPU` | `1` | Worker processes per GPU in `match.sh`. Keep `1` for normal single-GPU runs; values above 1 shard via `jobs/shards.py` |
@@ -96,17 +103,34 @@ Pass step options with `-e NAME=value`:
    jobs/submit.sh stage2_final --flavor h200 --timeout 6h --detach
    ```
 
-6. Evaluate the final model on all benchmark splits:
+6. Train and package a verified `funder-fast-v1` fast bundle and projected caches:
+
+   ```bash
+   jobs/submit.sh fast_fit --flavor h200 --timeout 6h --attempts 3 --detach
+   ```
+
+7. Evaluate the final model on all benchmark splits:
 
    ```bash
    jobs/submit.sh evaluate --flavor h200 --timeout 2h --detach
    ```
 
-7. Run inference on new queries or works:
+8. Run full-mode inference on new queries or works:
 
    ```bash
    jobs/submit.sh match --flavor h200 --timeout 3h --attempts 3 \
        -e INPUT=/bucket/inputs/queries.jsonl -e OUT=/bucket/runs/my-run/answers.jsonl
+   ```
+
+9. Run opt-in fast inference or fast evaluation:
+
+   ```bash
+   jobs/submit.sh match --flavor h200 --timeout 2h --attempts 3 \
+       -e FAST=1 -e INPUT=/bucket/inputs/queries.jsonl -e OUT=/bucket/runs/my-run/answers_fast.jsonl
+
+   jobs/submit.sh evaluate --flavor h200 --timeout 2h --detach \
+       -e FAST_MODEL_DIR=/bucket/runs/my-run/fast/bundle \
+       -e EVAL_OUT=/bucket/runs/my-run/eval_fast
    ```
 
 ## Sharded inference and throughput tuning
@@ -119,10 +143,12 @@ jobs/submit.sh match --flavor h200 --timeout 3h --attempts 3 \
     -e INPUT=/bucket/inputs/queries.jsonl -e OUT=/bucket/runs/my-run/answers.jsonl
 ```
 
+`match.sh` defaults `STAGE_MODE` to `inference`, so `stage_dataset_to_local` copies only `data/ror_records` and `data/lookups` to local scratch and skips multi-GB training splits and `ror_strata_metadata.json.gz`.
+
 When `N_GPUS * PROCS_PER_GPU > 1`, `match.sh` prepares the run in three steps:
 
 1. Computes per-process CPU budget `PER_PROC` from the container cgroup quota divided by `TOTAL_PARTS`. It pins `OMP_NUM_THREADS` to `2` and scales `RAYON_NUM_THREADS` to `PER_PROC / 4` capped at 4 when `PER_PROC > 4`, or `1` when `PER_PROC <= 4`. It then sets `WORKERS` to the min of 12 and `PER_PROC - RAYON_NUM_THREADS - 2` when `PER_PROC > 4`, or `PER_PROC - 1` clamped at 1 when `PER_PROC <= 4`, so lexical workers and tokenizer threads stay within the cgroup CPU budget.
-2. When `MODE` is not `answer` and `OUT` does not exist yet, runs `python -m funder_set_point.match retriever` once on the first visible GPU to build or validate `VECTORS` atomically before spawning workers.
+2. When `MODE` is not `answer` and `OUT` does not exist yet, prewarms the shared index once on the first visible GPU before spawning workers. Full mode runs `python -m funder_set_point.match retriever`, which verifies warm `VECTORS` files on CPU in under 0.1 seconds via `.meta.json` or zip header checks before falling back to GPU encoding. Fast mode with `FAST=1` runs `python -m funder_set_point.match fast-cache` once on the first visible GPU so parallel workers load the warm `FAST_CACHE` without racing to build it.
 3. Dispatches `jobs/shards.py` using local scratch `$WORK/parts` for shard input files and `$OUT.parts` on the bucket for `plan.json`, `order.bin`, and shard outputs.
 
 Use the default `PARTITION=hash` for corpora with repeated Mode 1 or Mode 2 funder strings so duplicates land on the same worker and hit `--dedup-cache`. Multi-assertion and contextual works hash on `record_id` to balance load across shards. Use `PARTITION=contiguous` when you want consecutive input rows grouped together without an `order.bin` join file.

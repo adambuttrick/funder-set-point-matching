@@ -28,6 +28,9 @@ DEFAULT_ROOT_DIR = default_root_dir()
 DEFAULT_WORK_DIR = "/tmp/hf_publish_work"
 RETRIEVER_REPO_ID = "adambuttrick/funder-set-point-retriever-e5-base"
 SET_MODEL_REPO_ID = "adambuttrick/funder-set-point-set-model-mmbert-base"
+FAST_MODEL_REPO_ID = "adambuttrick/funder-set-point-fast"
+
+_LOCAL_PATH_RE = re.compile(r"/(?:tmp|Users|bucket|upstream_bucket)(?:/[^\s\"']*)?")
 
 _MD_LINK_RE = re.compile(r"\]\([^)]*\)")
 _CURLY_QUOTES = ("\u201c", "\u201d", "\u2018", "\u2019")
@@ -139,11 +142,14 @@ def build_public_wild_400_scorecard(raw_scorecard: dict) -> dict:
     clean_meta = {k: copy.deepcopy(raw_meta[k]) for k in meta_keys if k in raw_meta}
     raw_pred_meta = raw_meta.get("prediction_metadata")
     if isinstance(raw_pred_meta, dict):
-        clean_meta["prediction_metadata"] = {
+        clean_pred_meta = {
             k: copy.deepcopy(v)
             for k, v in raw_pred_meta.items()
             if k not in ("wild_jsonl", "baseline_run_dir", "v1_run_dir")
         }
+        if isinstance(clean_pred_meta.get("fast_model"), str) and clean_pred_meta["fast_model"].startswith("/"):
+            clean_pred_meta["fast_model"] = FAST_MODEL_REPO_ID
+        clean_meta["prediction_metadata"] = clean_pred_meta
 
     raw_perm = raw_scorecard.get("annotator_perm_agreement") or {}
     perm_keys = (
@@ -177,10 +183,43 @@ def build_public_wild_400_scorecard(raw_scorecard: dict) -> dict:
     }
 
     dumped = json.dumps(public_scorecard, ensure_ascii=False)
-    for forbidden in ("/Users/", "funder_name", '"doi"'):
+    for forbidden in ("/Users/", "/tmp/", "/bucket/", "/upstream_bucket/", "funder_name", '"doi"'):
         if forbidden in dumped:
             raise AssertionError(f"Public wild_400 scorecard contains forbidden substring {forbidden!r}")
     return public_scorecard
+
+
+def sanitize_public_artifact(value: object) -> object:
+    """Replace container or workstation filesystem paths in public JSON and log artifacts."""
+    if isinstance(value, dict):
+        out: dict = {}
+        for k, v in value.items():
+            if k in ("predictions_dir_a", "predictions_dir_b", "scorecard_a", "scorecard_b"):
+                continue
+            if k in ("bundle_dir", "fast_model", "fast_bundle_dir", "model_dir") and isinstance(v, str) and v.startswith("/"):
+                out[k] = FAST_MODEL_REPO_ID
+            elif k == "fast_cache" and isinstance(v, str) and v.startswith("/"):
+                out[k] = os.path.basename(v)
+            else:
+                out[k] = sanitize_public_artifact(v)
+        return out
+    if isinstance(value, list):
+        return [sanitize_public_artifact(item) for item in value]
+    if isinstance(value, str):
+        if value.startswith("/tmp/work/dataset/"):
+            return "dataset/" + value[len("/tmp/work/dataset/") :]
+        if value.startswith("/dataset/"):
+            return "dataset/" + value[len("/dataset/") :]
+        if "/fast_out/bundle" in value:
+            return _LOCAL_PATH_RE.sub(FAST_MODEL_REPO_ID, value)
+        return _LOCAL_PATH_RE.sub("<redacted-path>", value)
+    return value
+
+
+def _assert_no_local_paths(text: str, label: str) -> None:
+    for forbidden in ("/Users/", "/tmp/", "/bucket/", "/upstream_bucket/"):
+        if forbidden in text:
+            raise AssertionError(f"{label} contains forbidden path prefix {forbidden!r}")
 
 
 def build_retriever_readme() -> str:
@@ -694,6 +733,312 @@ def stage_set_model(root_dir: str, src_dir: str, repo_dir: str, ror_cards_path: 
     return repo_dir
 
 
+def build_fast_model_readme() -> str:
+    """Render and validate the model card README for `adambuttrick/funder-set-point-fast`."""
+    readme = """---
+license: mit
+base_model:
+- intfloat/multilingual-e5-base
+- jhu-clsp/mmBERT-base
+datasets:
+- adambuttrick/funder-set-point-matching-train-validation-test
+tags:
+- ror
+- funders
+- funding
+- entity-linking
+- cross-encoder
+---
+
+# funder-set-point-fast
+
+This model is the opt-in `--fast` shortlist inference bundle for funder-to-ROR set point matching across Modes 1 to 5. It keeps the full 48-candidate Stage 1 retrieval pool, scores all 48 candidates on GPU with a Layer-8 E5 token-alignment interaction model, routes each query to a twin-preserving and parent-child-preserving shortlist of 4 or 8 ROR v2.16 cards, and scores the shortlist with an overlaid packed `mmBERT-base` reviewer and mode-conditioned Platt calibration.
+
+On one NVIDIA H200, `funder-set-point-fast` processes **1,134 to 1,177 unique Mode 1 assertions per second**, **726 unique Mode 2 assertions per second**, **538 to 555 unique Mode 3 assertions per second**, **430 to 444 unique Mode 4 assertions per second**, and **220 to 226 unique Mode 5 assertions per second**, while reaching **42,986 assertions per second** steady-state on streamed 120,000-row Mode 1 corpora. On `test`, paired exact McNemar comparison against the 48-card full model [funder-set-point-set-model-mmbert-base](https://huggingface.co/adambuttrick/funder-set-point-set-model-mmbert-base) gives `p = 1.0000` with 25 discordant wins each across 4,222 queries.
+
+## How to use
+
+Install [funder-set-point-matching](https://github.com/adambuttrick/funder-set-point-matching) with `uv sync --extra gpu` on Linux with CUDA. Download the ROR v2.16 records and lookup tables once, then pass `--fast` to `funder_set_point.match`:
+
+```bash
+uv run hf download adambuttrick/funder-set-point-matching-train-validation-test --repo-type dataset \
+    --include "data/ror_records/*" "data/lookups/*" --local-dir dataset
+
+uv run python -m funder_set_point.match run --fast \
+    --records dataset/data/ror_records --lookups dataset/data/lookups \
+    --fast-cache fast_cache.safetensors \
+    --input queries.jsonl --out answers.jsonl --workers 12
+```
+
+Add `--quantize-index` to store and load the projected passage token tables in symmetric int8 with fp16 scales, cutting resident GPU memory on H200 from 6.64 GiB to 4.10 GiB. Before launching multi-GPU or multi-process runs, prewarm the projected cache once with `match fast-cache`:
+
+```bash
+uv run python -m funder_set_point.match fast-cache \
+    --records dataset/data/ror_records \
+    --fast-model adambuttrick/funder-set-point-fast \
+    --fast-cache fast_cache.safetensors
+```
+
+From Python, pass `fast=True` to `FunderMatcher`:
+
+```python
+from funder_set_point.match import FunderMatcher
+
+with FunderMatcher(
+    records_dir="dataset/data/ror_records",
+    lookups_dir="dataset/data/lookups",
+    fast=True,
+    fast_cache="fast_cache.safetensors",
+    workers=12,
+) as matcher:
+    results = matcher.match(["National Science Foundation"])
+```
+
+Each output row returns calibrated probabilities at threshold `p >= 0.5`. `verify_fast_bundle` verifies every weight and config file in the bundle against `manifest.json` by SHA-256 before loading.
+
+## How the model works
+
+1. **Single-pass E5 encoding and dense retrieval.** The frozen `multilingual-e5-base` encoder runs one unpadded FlashAttention-2 forward pass per unique query up to 384 tokens, emitting pooled vectors, four quarter-span slots, 96 token vectors and IDs, and Layer-8 contextual token states, then retrieves the top 32 dense candidates and merges mode-isolated lexical candidates up to 48 records.
+2. **Layer-8 interaction scoring over all 48 candidates.** `InteractionScorer` combines 48 token-overlap and IDF features, 12 ROR lineage graph features, 28 query-parsed provenance features with zero train-serve skew, and bidirectional Layer-8 token alignment over 96-token ROR cards across the top dense and lexical candidates.
+3. **Safety-routed shortlist assembly.** `FunderBenefitRouter` assigns width 4 to clean high-margin queries and widens Mode 5, compound names, bare homonyms, ambiguous acronyms, bare funding schemes, and tight-margin queries to width 8 with zero width-0 bypasses. Across 65,336 evaluation queries, 46.0% route to width 4 and 54.0% route to width 8 for a mean shortlist width of 6.16 cards. Shortlist assembly preserves distinct-lineage homonym twins and grounded compound parent-child pairs.
+4. **Overlaid shortlist review and dual Platt calibration.** An overlaid packed `mmBERT-base` cross-encoder scores only the 4-card or 8-card shortlist and applies leak-free fold-0 Platt scaling per query mode: `mode1` uses `a = 0.64116` and `b = -0.780245`, `contextual` uses `a = 0.544748` and `b = -0.23776`, and global `calibration` stores `a = 0.566018` and `b = -0.402826` at threshold `0.5`.
+
+## Training details
+
+Training runs on one NVIDIA H200 in 88.1 minutes using `funder_set_point.fast_fit` with strict lineage holdout across all 2,886 sealed unseen RORs and their 1-hop lineage neighbors:
+
+1. Rebuilds natural 48-candidate Stage 1 pools across 334,572 filtered Stage 2A rows and re-scores unlabeled StartLux rows with the fold-0-clean `stage2a_model` teacher after removing contextual `pos_weight = 2.0` logit inflation.
+2. Trains a fold-0-clean `InteractionScorer` on 208,591 pure-gold non-fold-0 Stage 2B rows and a final `InteractionScorer` on 341,783 Stage 2A rows followed by 260,376 soft-out-of-fold-blended Stage 2B rows, plus a held-out disagreement risk gate across 60,849 reserved queries where top-4 shortlists show a 3.9% teacher disagreement rate prior to width-8 routing.
+3. Fits leak-free dual Platt calibration on 49,788 held-out fold-0 rows using a fold-0 shortlist reviewer, then trains the final shortlist reviewer across 141,617 Stage 2A shortlist rows and 3 epochs of width-preserving augmented Stage 2B shortlists.
+
+## Evaluation
+
+All metrics come from `evaluation/wild_400_scorecard.json`, `evaluation/final_evaluation_scorecard.json`, `evaluation/final_evaluation_scorecard_int8.json`, and `evaluation/compare_full_vs_fast.json` at `p >= 0.5`. Values are percentages.
+
+### Post-cutoff wild_400 benchmark
+
+| Slice | Queries | Exact match | Precision | Recall | F1 | NIL FPR |
+|---|---:|---:|---:|---:|---:|---:|
+| `overall_400` | 400 | 96.50 | 98.61 | 96.99 | 97.79 | 2.90 |
+| `natural_random_250` | 250 | 98.80 | 99.57 | 99.14 | 99.35 | 4.55 |
+| `unseen_surface_150` | 150 | 92.67 | 96.85 | 93.18 | 94.98 | 2.13 |
+| `crossref_200` | 200 | 96.00 | 98.08 | 96.23 | 97.14 | 1.92 |
+| `datacite_200` | 200 | 97.00 | 99.01 | 97.57 | 98.29 | 5.88 |
+| `positive_multi` | 26 | 76.92 | 100.00 | 90.00 | 94.74 | n/a |
+| Mode 1 `funder_string` | 400 | 96.50 | 99.11 | 96.52 | 97.80 | 2.33 |
+
+### Main splits
+
+| Split | Queries | Exact match | Precision | Recall | F1 fp16 | F1 int8 | NIL FPR |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `val` | 4,209 | 96.60 | 97.36 | 98.30 | 97.82 | 97.77 | 4.60 |
+| `test` | 4,222 | 96.76 | 97.46 | 98.53 | 97.99 | 97.99 | 6.42 |
+| `unseen_organizations` overall | 7,934 | 95.36 | 96.46 | 96.90 | 96.68 | 96.66 | 7.04 |
+| `unseen_organizations` strict 2,886 unseen RORs | 6,812 | 95.76 | 97.60 | 96.90 | 97.25 | 97.23 | n/a |
+| `benchmark_v2_16_aligned` occurrence-weighted | 3,505 | 98.06 | 99.72 | 97.52 | 98.61 | 98.60 | 0.24 |
+| `benchmark_v2_16_aligned` unweighted | 3,505 | 90.61 | 89.72 | 92.50 | 91.09 | 90.95 | 8.35 |
+
+Across all 114 split and 75 benchmark Chinese provincial and municipal NIL queries, NIL false-positive rate is `0.00%` and NSFC `01h0zpd94` conflation weight is `0` on both `fp16` and `int8` caches. Across all seven bare-scheme and bare-homonym Mode 1 slices, NIL false-positive rate improves by `-0.18 pp` to `-7.89 pp` relative to the 48-card full model.
+
+### Speed and memory on one NVIDIA H200
+
+| Workload | Full 48-card | Fast `fp16` | Fast `int8` |
+|---|---:|---:|---:|
+| Resident GPU VRAM | 1.35 GiB | 6.64 GiB | 4.10 GiB |
+| Mode 1 `funder_string` warm unique 3,500 | 670.4/s | 1,133.6/s | 1,176.7/s |
+| Mode 2 `funder_and_award` warm unique 3,500 | 386.4/s | 725.7/s | 394.4/s |
+| Mode 3 `assertion_set` warm unique 3,500 | 316.9/s | 537.8/s | 554.8/s |
+| Mode 4 `work_metadata` warm unique 3,500 | 288.3/s | 429.8/s | 444.1/s |
+| Mode 5 `statement_and_assertions` warm unique 1,927 | 190.2/s | 220.4/s | 225.8/s |
+| Mode 1 `match.sh` 120k stream steady-state | 34,668/s | 42,986/s | n/a |
+| Mode 2 `match.sh` 20k stream steady-state | 3,555/s | 6,005/s | n/a |
+| Mode 3 `match.sh` 20k stream steady-state | 2,701/s | 4,138/s | n/a |
+
+## Files
+
+| Path | Content |
+|---|---|
+| `manifest.json` | Schema, ROR v2.16 records SHA-256, fold-0 dual Platt calibration, and SHA-256 hashes of all bundle weights and configs |
+| `scorer.safetensors`, `reviewer.safetensors`, `router.safetensors` | Layer-8 interaction scorer, shortlist reviewer overlay weights, and shortlist routing policy |
+| `retriever/` | Frozen Stage 1 `multilingual-e5-base` retriever weights, tokenizer, and SentenceTransformer config |
+| `set_model/` | Base `mmBERT-base` set cross-encoder weights, fp32 head, tokenizer, and config |
+| `ror_v2_16/ror_cards.jsonl.gz` | Compact ROR v2.16 cards with 61 conflated FundRef IDs stripped |
+| `logs/` | `fit_summary.json` and `fast_fit.log` |
+| `evaluation/` | `final_evaluation_scorecard.json`, `final_evaluation_scorecard_int8.json`, `compare_full_vs_fast.json`, `wild_400_scorecard.json`, and `benchmark_match_fast.json` |
+
+## License and credits
+
+Model weights derive from [intfloat/multilingual-e5-base](https://huggingface.co/intfloat/multilingual-e5-base) and [jhu-clsp/mmBERT-base](https://huggingface.co/jhu-clsp/mmBERT-base) under the MIT license. ROR v2.16 metadata is CC0. Teacher judgments come from [StartLux-Decision-v1.1-27B-Instant](https://huggingface.co/startlux-models/StartLux-Decision-v1.1-27B-Instant) by StartLux Labs.
+"""
+    validate_readme_prose(readme, "fast_model README.md")
+    return readme
+
+
+def _write_sentence_transformer_configs(retriever_repo_dir: str) -> None:
+    _write_json(
+        os.path.join(retriever_repo_dir, "modules.json"),
+        [
+            {"idx": 0, "name": "0", "path": "", "type": "sentence_transformers.models.Transformer"},
+            {"idx": 1, "name": "1", "path": "1_Pooling", "type": "sentence_transformers.models.Pooling"},
+            {"idx": 2, "name": "2", "path": "2_Normalize", "type": "sentence_transformers.models.Normalize"},
+        ],
+    )
+    _write_json(
+        os.path.join(retriever_repo_dir, "1_Pooling", "config.json"),
+        {
+            "word_embedding_dimension": 768,
+            "pooling_mode_cls_token": False,
+            "pooling_mode_mean_tokens": True,
+            "pooling_mode_max_tokens": False,
+            "pooling_mode_mean_sqrt_len_tokens": False,
+            "pooling_mode_weightedmean_tokens": False,
+            "pooling_mode_lasttoken": False,
+            "include_prompt": True,
+        },
+    )
+    _write_json(
+        os.path.join(retriever_repo_dir, "config_sentence_transformers.json"),
+        {
+            "model_type": "SentenceTransformer",
+            "prompts": {"query": "query: ", "document": "", "passage": "passage: "},
+            "default_prompt_name": None,
+            "similarity_fn_name": "cosine",
+        },
+    )
+    _write_json(
+        os.path.join(retriever_repo_dir, "sentence_bert_config.json"),
+        {"max_seq_length": 384, "do_lower_case": False},
+    )
+
+
+def stage_fast_model(root_dir: str, src_dir: str, repo_dir: str, ror_cards_path: str) -> str:
+    """Stage and cryptographically verify the `adambuttrick/funder-set-point-fast` repository."""
+    _ensure_src_on_path(root_dir)
+    from funder_set_point.fast_bundle import file_sha256, verify_fast_bundle
+
+    if os.path.isdir(repo_dir):
+        shutil.rmtree(repo_dir)
+    os.makedirs(repo_dir, exist_ok=True)
+
+    bundle_src = os.path.join(src_dir, "bundle") if os.path.isfile(os.path.join(src_dir, "bundle", "manifest.json")) else src_dir
+    manifest_in = _resolve_first([os.path.join(bundle_src, "manifest.json")], "fast bundle manifest.json")
+    with open(manifest_in, encoding="utf-8") as f:
+        raw_manifest = json.load(f)
+
+    for top_file in ("scorer.safetensors", "reviewer.safetensors", "router.safetensors"):
+        _copy_file(
+            _resolve_first([os.path.join(bundle_src, top_file)], f"fast bundle {top_file}"),
+            os.path.join(repo_dir, top_file),
+        )
+
+    ret_files = (
+        "config.json",
+        "model.safetensors",
+        "retriever_config.json",
+        "sentencepiece.bpe.model",
+        "special_tokens_map.json",
+        "tokenizer.json",
+        "tokenizer_config.json",
+    )
+    for fname in ret_files:
+        _copy_file(
+            _resolve_first([os.path.join(bundle_src, "retriever", fname)], f"fast retriever {fname}"),
+            os.path.join(repo_dir, "retriever", fname),
+        )
+    _write_sentence_transformer_configs(os.path.join(repo_dir, "retriever"))
+
+    set_files = (
+        "config.json",
+        "model.safetensors",
+        "head.safetensors",
+        "set_model_config.json",
+        "special_tokens_map.json",
+        "tokenizer.json",
+        "tokenizer_config.json",
+    )
+    for fname in set_files:
+        _copy_file(
+            _resolve_first([os.path.join(bundle_src, "set_model", fname)], f"fast set_model {fname}"),
+            os.path.join(repo_dir, "set_model", fname),
+        )
+
+    sha_map: dict[str, str] = {}
+    for walk_root, dirs, files in os.walk(repo_dir):
+        dirs[:] = sorted(d for d in dirs if not d.startswith("."))
+        for fname in sorted(files):
+            if fname.startswith(".") or fname == "manifest.json":
+                continue
+            full_p = os.path.join(walk_root, fname)
+            rel_p = os.path.relpath(full_p, repo_dir).replace(os.sep, "/")
+            sha_map[rel_p] = file_sha256(full_p)
+
+    clean_manifest = {
+        "schema": raw_manifest["schema"],
+        "records_sha256": raw_manifest["records_sha256"],
+        "primary_seed": int(raw_manifest.get("primary_seed", 1363)),
+        "sha256": sha_map,
+    }
+    if "calibration_fold0" in raw_manifest:
+        clean_manifest["calibration_fold0"] = sanitize_public_artifact(raw_manifest["calibration_fold0"])
+    _write_json(os.path.join(repo_dir, "manifest.json"), clean_manifest)
+    verify_fast_bundle(repo_dir)
+
+    _copy_file(ror_cards_path, os.path.join(repo_dir, "ror_v2_16", "ror_cards.jsonl.gz"))
+
+    fit_sum_src = _resolve_first(
+        [os.path.join(src_dir, "fit_summary.json"), os.path.join(src_dir, "logs", "fit_summary.json")],
+        "fit_summary.json",
+    )
+    with open(fit_sum_src, encoding="utf-8") as f:
+        fit_sum = sanitize_public_artifact(json.load(f))
+    fit_sum_txt = json.dumps(fit_sum, ensure_ascii=False)
+    _assert_no_local_paths(fit_sum_txt, "fit_summary.json")
+    _write_json(os.path.join(repo_dir, "logs", "fit_summary.json"), fit_sum)
+
+    fit_log_candidates = [os.path.join(src_dir, "fast_fit.log"), os.path.join(src_dir, "logs", "fast_fit.log")]
+    for cand in fit_log_candidates:
+        if os.path.isfile(cand):
+            with open(cand, encoding="utf-8") as f:
+                clean_log = _LOCAL_PATH_RE.sub("<path>", f.read())
+            _assert_no_local_paths(clean_log, "fast_fit.log")
+            _write_text(os.path.join(repo_dir, "logs", "fast_fit.log"), clean_log)
+            break
+
+    json_eval_specs = (
+        ("final_evaluation_scorecard.json", ["final_evaluation_scorecard_fast.json", "final_evaluation_scorecard.json", "evaluation/final_evaluation_scorecard.json"], True),
+        ("final_evaluation_scorecard_int8.json", ["final_evaluation_scorecard_fast_int8.json", "final_evaluation_scorecard_int8.json", "evaluation/final_evaluation_scorecard_int8.json"], False),
+        ("compare_full_vs_fast.json", ["compare_full_vs_fast.json", "evaluation/compare_full_vs_fast.json"], False),
+        ("benchmark_match_fast.json", ["benchmark_match_fast_report.json", "benchmark_match_fast.json", "evaluation/benchmark_match_fast.json"], False),
+    )
+    for dst_name, rel_cands, required in json_eval_specs:
+        cands = [os.path.join(src_dir, rc) for rc in rel_cands]
+        found = next((p for p in cands if os.path.isfile(p)), None)
+        if found is None:
+            if required:
+                raise FileNotFoundError(f"Missing {dst_name}; checked: {', '.join(cands)}")
+            continue
+        with open(found, encoding="utf-8") as f:
+            clean_obj = sanitize_public_artifact(json.load(f))
+        dumped = json.dumps(clean_obj, ensure_ascii=False)
+        _assert_no_local_paths(dumped, dst_name)
+        _write_json(os.path.join(repo_dir, "evaluation", dst_name), clean_obj)
+
+    wild_src = _resolve_first(
+        [
+            os.path.join(src_dir, "wild_400_scorecard_full_and_fast.json"),
+            os.path.join(src_dir, "wild_400_scorecard.json"),
+            os.path.join(src_dir, "evaluation", "wild_400_scorecard.json"),
+        ],
+        "fast wild_400_scorecard.json",
+    )
+    with open(wild_src, encoding="utf-8") as f:
+        pub_wild = build_public_wild_400_scorecard(json.load(f))
+    _write_json(os.path.join(repo_dir, "evaluation", "wild_400_scorecard.json"), pub_wild)
+
+    _write_text(os.path.join(repo_dir, "README.md"), build_fast_model_readme())
+    return repo_dir
+
+
 def upload_repo(
     repo_dir: str,
     repo_id: str,
@@ -718,7 +1063,7 @@ def upload_repo(
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--target", choices=["retriever", "set_model", "both"], default="both")
+    ap.add_argument("--target", choices=["retriever", "set_model", "fast", "both", "all"], default="both")
     mode_group = ap.add_mutually_exclusive_group()
     mode_group.add_argument("--stage-only", action="store_true", help="Stage repos locally without uploading (default)")
     mode_group.add_argument("--upload", action="store_true", help="Stage repos and upload to Hugging Face Hub")
@@ -726,6 +1071,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--root-dir", "--data-dir", dest="root_dir", default=DEFAULT_ROOT_DIR)
     ap.add_argument("--retriever-repo", default=RETRIEVER_REPO_ID)
     ap.add_argument("--set-model-repo", default=SET_MODEL_REPO_ID)
+    ap.add_argument("--fast-repo", default=FAST_MODEL_REPO_ID)
+    ap.add_argument("--fast-src-dir", default=None, help="Source directory holding fast bundle/, fit_summary.json, and evaluation JSONs")
     ap.add_argument("--commit-message", default="Publish funder set point matching model")
     ap.add_argument("--private", action="store_true")
     ap.add_argument("--overwrite-cards", action="store_true")
@@ -738,7 +1085,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     print(f"ROR cards ready: {cards_path}", flush=True)
 
-    if args.target in ("retriever", "both"):
+    if args.target in ("retriever", "both", "all"):
         repo_ret = stage_retriever(
             args.root_dir,
             os.path.join(args.work_dir, "src_retriever"),
@@ -750,7 +1097,7 @@ def main(argv: list[str] | None = None) -> int:
             upload_repo(repo_ret, args.retriever_repo, args.commit_message, private=args.private)
             print(f"Uploaded retriever repo: {args.retriever_repo}", flush=True)
 
-    if args.target in ("set_model", "both"):
+    if args.target in ("set_model", "both", "all"):
         repo_set = stage_set_model(
             args.root_dir,
             os.path.join(args.work_dir, "src_set_model"),
@@ -766,6 +1113,23 @@ def main(argv: list[str] | None = None) -> int:
                 private=args.private,
             )
             print(f"Uploaded set-model repo: {args.set_model_repo}", flush=True)
+
+    if args.target in ("fast", "all"):
+        repo_fast = stage_fast_model(
+            args.root_dir,
+            args.fast_src_dir or os.path.join(args.work_dir, "src_fast"),
+            os.path.join(args.work_dir, "repo_fast"),
+            cards_path,
+        )
+        print(f"Staged fast-model repo: {repo_fast}", flush=True)
+        if args.upload:
+            upload_repo(
+                repo_fast,
+                args.fast_repo,
+                args.commit_message,
+                private=args.private,
+            )
+            print(f"Uploaded fast-model repo: {args.fast_repo}", flush=True)
 
     return 0
 
