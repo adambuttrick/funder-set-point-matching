@@ -1,10 +1,12 @@
 # Inference
 
-This document explains how to link funder assertions to ROR v2.16 records with the trained retriever and set model. The inference code lives in `src/funder_set_point/match.py`, `src/funder_set_point/hub_set_model.py`, `src/funder_set_point/candidates.py`, and `src/funder_set_point/data_loader.py`.
+This document explains how to link funder assertions to ROR v2.16 records with the trained retriever and set model. The inference code lives in `src/funder_set_point/match.py`, `src/funder_set_point/dense_retriever.py`, `src/funder_set_point/match_io.py`, `src/funder_set_point/hub_set_model.py`, `src/funder_set_point/candidates.py`, and `src/funder_set_point/data_loader.py`.
 
 | Module | Role |
 |---|---|
-| `match.py` | Runs the end-to-end pipeline, chunked streaming, `--resume`, and `FunderMatcher` Python class |
+| `match.py` | Runs the end-to-end pipeline, two-phase lexical dispatch, `retriever` prewarming, and `FunderMatcher` Python class |
+| `dense_retriever.py` | Encodes queries and ROR cards with config-aware atomic `ror_vectors.pt` caching and Hub vector fallback |
+| `match_io.py` | Normalizes `.txt`/`.txt.gz` and `.jsonl`/`.jsonl.gz` inputs, manages the bounded `--dedup-cache` LRU, and handles async chunk writing |
 | `hub_set_model.py` | Provides the standalone `SetMatcher` loader, `Packer`, and `format_query` with zero training dependencies |
 | `candidates.py` | Implements `FunderCandidateGenerator` for lexical windows, acronyms, schemes, grant prefixes, and external IDs |
 | `data_loader.py` | Implements `ModeIsolatedCandidateGenerator`, compact card formatting, and deterministic candidate shuffling |
@@ -32,23 +34,32 @@ uv run python -m funder_set_point.match run --input queries.jsonl \
     --record-vectors ror_vectors.pt --out answers.jsonl
 ```
 
-The first run encodes all 150,849 ROR card texts if `ror_vectors.pt` does not exist locally, then saves the vectors for reuse. You can also download the precomputed `ror_v2_16/ror_vectors.pt` directly from `adambuttrick/funder-set-point-retriever-e5-base`.
+The first run encodes all 150,849 ROR card texts if `ror_vectors.pt` does not exist locally, then saves the vectors atomically for reuse. You can also download the precomputed `ror_v2_16/ror_vectors.pt` directly from `adambuttrick/funder-set-point-retriever-e5-base`, or build and verify the cache ahead of time with `match retriever`:
 
-`match run` automatically overlaps the next chunk's CPU preparation and lexical matching with Stage 2 GPU scoring. Pass `--workers N` greater than 1 to `run` or `candidates` to enable a persistent multiprocessing lexical pool that runs concurrently with GPU dense retrieval.
+```bash
+uv run python -m funder_set_point.match retriever \
+    --records dataset/data/ror_records --lookups dataset/data/lookups \
+    --retriever adambuttrick/funder-set-point-retriever-e5-base \
+    --record-vectors ror_vectors.pt
+```
+
+Prewarming `ror_vectors.pt` once before launching multiple processes stops parallel workers from encoding the ROR registry at the same time.
+
+`match run` overlaps the next chunk's CPU preparation and lexical matching with Stage 2 GPU scoring. Pass `--workers N` greater than 1 to `run` or `candidates` to run a persistent multiprocessing lexical pool alongside GPU dense retrieval.
 
 ### Accepted input formats
 
 The CLI accepts three input formats:
 
-1. **Plain text `.txt`**: One funder name per line. The matcher assigns 0-based string line indices as `"id"` and serializes each line as a Mode 1 query.
-2. **Query JSON Lines `.jsonl` or `.jsonl.gz`**: Rows with `{"id": ..., "text": ...}` use `text` directly if it starts with `[TARGET]`, or format it as Mode 1 via `format_query`. Rows with structured fields `name` or `funder_name`, `scheme`, `award_ids`, `award_title`, `siblings`, `work_countries`, `work_affiliations`, `work_affiliation_rors`, `work_language`, `work_type`, `work_venue`, `work_title`, and `funding_statement` format via `format_query` and pass through the mode-isolated candidate generator.
-3. **Canonical work JSON Lines `.jsonl` or `.jsonl.gz`**: Rows with `{"record_id": ..., "assertions": [...]}` emit one output row per assertion with `"id": f"{record_id}:{idx}"` using the richest mode available on that work.
+1. **Plain text `.txt` or `.txt.gz`.** One funder name per line. The matcher assigns 0-based string line indices as `"id"` and formats each line as a Mode 1 query.
+2. **Query JSON Lines `.jsonl` or `.jsonl.gz`.** Rows with `{"id": ..., "text": ...}` use `text` directly if it starts with `[TARGET]`, or format it as Mode 1 via `format_query`. Rows with structured fields `name` or `funder_name`, `scheme`, `award_ids`, `award_title`, `siblings`, `work_countries`, `work_affiliations`, `work_affiliation_rors`, `work_language`, `work_type`, `work_venue`, `work_title`, and `funding_statement` format via `format_query` and pass through the mode-isolated candidate generator.
+3. **Canonical work JSON Lines `.jsonl` or `.jsonl.gz`.** Rows with `{"record_id": ..., "assertions": [...]}` emit one output row per assertion with `"id": f"{record_id}:{idx}"` using the richest mode available on that work. Works with an empty `assertions` list emit zero output rows.
 
 Each output row of `run` and `answer` has the form `{"id": str, "ror_ids": list[str], "p": list[float]}`. An empty `ror_ids` list indicates abstention.
 
-## Chunked streaming and resume
+## Chunked streaming, deduplication, and resume
 
-`match` processes inputs in chunks of 100,000 rows by default via `--chunk-size`. Within each chunk, it deduplicates identical queries so repeated strings run through the retriever and set model once, then writes results to `--out` in the exact input order and flushes to disk.
+`match` processes inputs in chunks of 100,000 rows by default via `--chunk-size`. Within each chunk, it deduplicates identical queries so repeated inputs run through the retriever and set model once. Across chunks, `--dedup-cache` keeps an in-memory LRU cache of the 200,000 most recent query results by default. Pass `--dedup-cache 0` to turn cross-chunk caching off. On repeated Mode 1 and Mode 2 corpora, cross-chunk caching avoids re-scoring frequent funder strings across chunk boundaries while writing results in exact input order.
 
 If an uncompressed `.jsonl` run stops early, pass the same command with `--resume` and the same `--chunk-size`:
 
@@ -60,7 +71,29 @@ uv run python -m funder_set_point.match run --input queries.jsonl \
     --record-vectors ror_vectors.pt --out answers.jsonl --resume
 ```
 
-`--resume` validates complete lines already written to `--out`, trims any partial trailing line, and continues from the next input row.
+`--resume` validates complete lines already written to `--out`, trims any partial trailing line, and continues from the next expanded output item. If `--out` already holds every expected output row, `match` exits immediately without loading GPU weights.
+
+## Multi-GPU and multi-process sharding
+
+Use `jobs/shards.py` to split one input file across multiple GPUs or multiple worker processes per GPU via `--procs-per-gpu`:
+
+```bash
+uv run python jobs/shards.py \
+    --input queries.jsonl --out answers.jsonl \
+    --gpus 4 --procs-per-gpu 2 --partition hash -- \
+    uv run python -m funder_set_point.match run \
+        --records dataset/data/ror_records --lookups dataset/data/lookups \
+        --retriever adambuttrick/funder-set-point-retriever-e5-base \
+        --set-model adambuttrick/funder-set-point-set-model-mmbert-base \
+        --record-vectors ror_vectors.pt --dedup-cache 200000 --workers 10
+```
+
+`jobs/shards.py` reads `.txt`, `.txt.gz`, `.jsonl`, and `.jsonl.gz` inputs, honors existing `CUDA_VISIBLE_DEVICES` masks including MIG UUIDs, and assigns worker `i` to `visible_devices[i // procs_per_gpu]`. It handles two partition modes:
+
+- **`hash`, the default.** Streams the input once and routes rows by CRC32 to `gpus * procs_per_gpu` shards while writing output-line shard indices to `<out>.parts/order.bin`. Plain strings, flat queries, and Mode 1 or Mode 2 single-assertion works hash on funder text, scheme, and award IDs so duplicates co-locate on the same worker and hit `--dedup-cache`. Multi-assertion works and contextual works hash on `record_id` so high-volume funders spread evenly across workers instead of creating a straggler shard.
+- **`contiguous`.** Splits consecutive rows into shards without reordering and joins shard outputs sequentially after checking every shard's output line count.
+
+For canonical works, `jobs/shards.py` records one output entry per assertion in `order.bin` and skips 0-assertion works, matching `match.py` line for line. Rows without an explicit ID receive injected global 0-based non-blank indices before sharding so fallback IDs stay identical to a single-process run. If a sharded run stops early, `<out>.parts/plan.json` validates `--gpus`, `--procs-per-gpu`, and `--partition` on resume, skips 0-row shards, and reassembles `<out>` atomically once all workers finish.
 
 ## Match in two steps
 
@@ -101,12 +134,12 @@ with FunderMatcher(
     set_model="adambuttrick/funder-set-point-set-model-mmbert-base",
     lookups_dir="dataset/data/lookups",
     record_vectors="ror_vectors.pt",
-    workers=8,
+    workers=16,
 ) as m:
     results = m.match(["National Science Foundation"])
 ```
 
-Set `workers` to a value above 1 to enable a persistent CPU lexical pool. Using a `with` block or calling the `close` method shuts down the worker pool after matching finishes.
+Set `workers` above 1 to enable a persistent CPU lexical pool. Using a `with` block or calling the `close` method shuts down the worker pool after matching finishes.
 
 ### Standalone Hub set model
 
@@ -140,12 +173,12 @@ preds = matcher.predict([
 
 `ModeIsolatedCandidateGenerator` sanitizes each record before generating candidates so Stage 1 never leaks fields outside the active mode. Across modes, `FunderCandidateGenerator` combines six candidate signals:
 
-1. **IDF-weighted lexical window search**: Splits `[TARGET]` text and `[STATEMENT]` spans at punctuation, `of`, and `and` boundaries, expands common multilingual abbreviations such as `univ` and `fdn`, and extracts CJK character bigrams. A prefix screen in `numpy` filters out variants whose rare tokens cannot reach the IDF cut of 4.2 or half of total IDF, leaving only high-coverage matches with place and funder-type bonuses.
-2. **Acronym and initialism lookup**: Matches case-sensitive acronyms and short-query case-folded acronyms, prioritizing records matching `[WORK]` or `[SIBLINGS]` countries and `funder` or `government` ROR types. A synthetic `uox` and `ux` initialism index provides fallback candidates for phrases like `"University of X"` when context agrees.
-3. **Homonym and variant tables**: Looks up normalized names in `ambiguous_funder_names_ror.json` covering 4,014 ambiguous funder variants and OpenAlex funder names.
-4. **Funding scheme and award-prefix rules**: Maps scheme strings via `scheme_to_ror_candidates.json`, extracts two-letter NIH institute codes from grant patterns such as `R01CA123456` via `nih_ic_to_ror.json`, and maps UKRI prefixes such as `EP/` and `MR/` via `ukri_council_to_ror.json`.
-5. **External ID resolution**: Resolves valid inline or sibling `ror`, `fundref`, `isni`, and `grid` identifiers while blocking the 61 conflated Chinese provincial FundRef IDs.
-6. **Relation expansion**: Adds `parent` and matching `child` records of the top 12 hits so compound or hierarchical assertions have every named organization in the candidate pool.
+1. **IDF-weighted lexical window search.** Splits `[TARGET]` text and `[STATEMENT]` spans at punctuation, `of`, and `and` boundaries, expands common multilingual abbreviations such as `univ` and `fdn`, and extracts CJK character bigrams. A prefix screen in `numpy` filters out variants whose rare tokens cannot reach the IDF cut of 4.2 or half of total IDF, leaving only high-coverage matches with place and funder-type bonuses.
+2. **Acronym and initialism lookup.** Matches case-sensitive acronyms and short-query case-folded acronyms, prioritizing records matching `[WORK]` or `[SIBLINGS]` countries and `funder` or `government` ROR types. A synthetic `uox` and `ux` initialism index provides fallback candidates for phrases like `"University of X"` when context agrees.
+3. **Homonym and variant tables.** Looks up normalized names in `ambiguous_funder_names_ror.json` covering 4,014 ambiguous funder variants and OpenAlex funder names.
+4. **Funding scheme and award-prefix rules.** Maps scheme strings via `scheme_to_ror_candidates.json`, extracts two-letter NIH institute codes from grant patterns such as `R01CA123456` via `nih_ic_to_ror.json`, and maps UKRI prefixes such as `EP/` and `MR/` via `ukri_council_to_ror.json`.
+5. **External ID resolution.** Resolves valid inline or sibling `ror`, `fundref`, `isni`, and `grid` identifiers while blocking the 61 conflated Chinese provincial FundRef IDs.
+6. **Relation expansion.** Adds `parent` and matching `child` records of the top 12 hits so compound or hierarchical assertions have every named organization in the candidate pool.
 
 Ties in exact and acronym ranking break deterministically by a `blake2b` hash of the input text and the candidate ROR ID.
 
@@ -170,6 +203,22 @@ Cards omit raw FundRef IDs, `child` lists, and `related` lists so multilingual n
 
 ## Packed FlashAttention-2 inference on CUDA GPUs
 
-When `flash-attn` is installed on a CUDA GPU via `uv sync --extra gpu`, `SetMatcher` packs all queries and candidate cards in a batch into one unpadded 1D token tensor up to `--batch-tokens 65536`. Longest inputs pack first to balance batch shapes. The ModernBERT encoder runs in `bf16` using `flash_attention_2` with `cu_seqlens` boundaries, and the linear scoring head runs in `fp32` on mean-pooled candidate token states.
+Installing the GPU extra with `uv sync --extra gpu` installs `flash-attn` on Linux x86_64 Python 3.12 and `orjson` for fast JSONL serialization. On Ampere and newer CUDA GPUs with `flash-attn` installed, `SetMatcher` packs all queries and candidate cards in a batch into one unpadded 1D token tensor up to `--batch-tokens 65536`. Longest inputs pack first to balance batch shapes. The ModernBERT encoder runs in `bf16` using `flash_attention_2` with `cu_seqlens` boundaries, and the linear scoring head runs in `fp32` on mean-pooled candidate token states.
 
-When FlashAttention-2 is absent, `SetMatcher` falls back automatically to padded SDPA batches of `--batch-size 32` in `bf16` on CUDA or `fp32` on CPU and Apple Silicon. On `wild_400`, packed Hub inference across 400 works and 652 unique queries completes in 115.4 seconds on one CUDA GPU.
+On older pre-Ampere `fp16` CUDA cards or when FlashAttention-2 is absent, `SetMatcher` falls back automatically to padded SDPA batches of `--batch-size 32` in `bf16` or `fp16` on CUDA or `fp32` on CPU and Apple Silicon. On `wild_400`, packed Hub inference across 400 works and 652 unique queries completes in 115.4 seconds on one CUDA GPU.
+
+## Benchmarking and parity checks
+
+Run `jobs/benchmark_match.py` on a GPU host to record warm throughput and verify equivalence:
+
+```bash
+uv run python jobs/benchmark_match.py \
+    --dataset-dir dataset \
+    --records dataset/data/ror_records --lookups dataset/data/lookups \
+    --retriever adambuttrick/funder-set-point-retriever-e5-base \
+    --set-model adambuttrick/funder-set-point-set-model-mmbert-base \
+    --record-vectors ror_vectors.pt \
+    --json-out benchmark_report.json
+```
+
+The script measures warm Stage 1 dense and lexical throughput, Stage 2 packed `mmBERT-base` throughput, end-to-end `assertions/s`, and peak CUDA allocated memory in GiB via `torch.cuda.max_memory_allocated` on both Mode 1 queries and Mode 4/5 contextual works, plus cross-chunk `--dedup-cache` speedup on a repeated Mode 1 corpus. It verifies exact candidate equivalence across single-pass `phase="full"` with `workers=1`, explicit two-phase lexical dispatch, and parallel `FunderMatcher.candidates`, checks output parity between single-process `match run` and 2-shard `jobs/shards.py` in both `hash` and `contiguous` modes, and runs a packed `flash_attention_2` backward autograd check when CUDA and `flash-attn` are available.

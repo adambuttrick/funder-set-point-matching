@@ -66,7 +66,7 @@ trap 'rm -rf "$stage"' EXIT
 code_tar=$stage/code.tar.gz
 
 items=()
-for p in src jobs scripts pyproject.toml uv.lock README.md .python-version; do
+for p in src jobs scripts docs tests pyproject.toml uv.lock README.md .python-version; do
     if [ -e "$root/$p" ]; then
         items+=("$p")
     fi

@@ -19,9 +19,11 @@ import os
 import random
 import re
 import sys
+import tempfile
 import time
 import unicodedata
 from collections import Counter, defaultdict
+from types import SimpleNamespace
 
 import numpy as np
 
@@ -37,6 +39,21 @@ from funder_set_point.records import (
     resolve_lookup_path,
 )
 from funder_set_point.serialize import MODES, serialize_query
+from funder_set_point.hub_set_model import (
+    Packer as BasePacker,
+    SetMatcher,
+    SetModel,
+    calibrate_prob,
+    cuda_amp_dtype,
+    flash_attn_available,
+    is_bare_mode1_query,
+    load_encoder,
+    packed_scores as score_packed,
+    ranges as _ranges,
+    resolve_query_calibration,
+    scores as score_padded,
+    token_batches as _token_batches,
+)
 from funder_set_point.splits import (
     assign_blend_weights,
     cluster_records_by_work_identity,
@@ -208,6 +225,50 @@ def write_jsonl_gz(path, rows):
     with gzip.open(path, "wt", encoding="utf-8") as gz:
         for r in rows:
             gz.write(json.dumps(r, ensure_ascii=False) + "\n")
+
+
+def _atomic_write_json(path, payload):
+    parent = os.path.dirname(os.path.abspath(path))
+    os.makedirs(parent, exist_ok=True)
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=parent, suffix=".tmp", delete=False
+        ) as f:
+            tmp_path = f.name
+            json.dump(payload, f, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, path)
+    except BaseException:
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+        raise
+
+
+def _atomic_write_parquet(path, table, compression="snappy"):
+    import pyarrow.parquet as pq
+
+    parent = os.path.dirname(os.path.abspath(path))
+    os.makedirs(parent, exist_ok=True)
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="wb", dir=parent, suffix=".tmp", delete=False) as f:
+            tmp_path = f.name
+            pq.write_table(table, f, compression=compression)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, path)
+    except BaseException:
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+        raise
 
 
 # ---------------------------------------------------------------------------
@@ -834,20 +895,32 @@ def apply_training_augmentations(tr_row, raw_cands, ror_by_id, seed, epoch_idx):
 
 
 # ---------------------------------------------------------------------------
-# Packed Set Cross-Encoder (torch/transformers guarded inside functions/classes)
+# Packed Set Cross-Encoder (delegated to hub_set_model; training extensions below)
 # ---------------------------------------------------------------------------
 
-def flash_attn_available():
-    try:
-        import flash_attn  # noqa: F401
-        return True
-    except ImportError:
+def _is_fa2_encoder(model) -> bool:
+    cfg = getattr(getattr(model, "enc", None), "config", None)
+    attn = getattr(cfg, "_attn_implementation", None) or getattr(cfg, "attn_implementation", None)
+    return attn == "flash_attention_2"
+
+
+def _is_fa2_modernbert(model) -> bool:
+    cfg = getattr(getattr(model, "enc", None), "config", None)
+    return getattr(cfg, "model_type", None) == "modernbert" and _is_fa2_encoder(model)
+
+
+def _should_use_packed_training(model_path, revision, dev, no_packed=False) -> bool:
+    if no_packed or dev.type != "cuda" or not flash_attn_available(dev):
         return False
+    from transformers import AutoConfig
 
-
-def _ranges(start, length):
-    end = np.cumsum(length)
-    return np.arange(end[-1] if len(end) else 0) + np.repeat(start - (end - length), length)
+    try:
+        conf = AutoConfig.from_pretrained(model_path, revision=revision)
+    except Exception:
+        if revision is None:
+            raise
+        conf = AutoConfig.from_pretrained(model_path, revision=None)
+    return getattr(conf, "model_type", None) == "modernbert"
 
 
 def load_encoder_and_tokenizer(
@@ -858,71 +931,32 @@ def load_encoder_and_tokenizer(
     compile_model=False,
 ):
     import torch
-    from transformers import AutoConfig, AutoModel, AutoTokenizer
+    from transformers import AutoTokenizer
 
-    if dtype is None:
-        dtype = torch.float32
+    dtype = torch.float32 if dtype is None else dtype
     rev = base_revision
     try:
-        conf = AutoConfig.from_pretrained(base, revision=rev)
+        enc = load_encoder(base, revision=rev, dtype=dtype, attn_implementation=attn_implementation, compile=compile_model)
     except Exception:
-        if rev is not None:
-            rev = None
-            conf = AutoConfig.from_pretrained(base, revision=None)
-        else:
+        if rev is None:
             raise
-
-    kw = {}
-    if getattr(conf, "model_type", None) == "modernbert":
-        kw = {"reference_compile": compile_model, "attn_implementation": attn_implementation or "sdpa"}
-    elif attn_implementation:
-        kw = {"attn_implementation": attn_implementation}
-
-    try:
-        enc = AutoModel.from_pretrained(base, revision=rev, dtype=dtype, **kw)
-    except TypeError:
-        enc = AutoModel.from_pretrained(base, revision=rev, torch_dtype=dtype, **kw)
-    tok = AutoTokenizer.from_pretrained(base, revision=rev)
-    return enc, tok
+        rev = None
+        enc = load_encoder(base, revision=None, dtype=dtype, attn_implementation=attn_implementation, compile=compile_model)
+    return enc, AutoTokenizer.from_pretrained(base, revision=rev)
 
 
 def create_set_model(encoder):
-    import torch
-
-    class SetModel(torch.nn.Module):
-        """Encoder + fp32 linear head on mean-pooled candidate token hidden states."""
-
-        def __init__(self, enc):
-            super().__init__()
-            self.enc = enc
-            self.head = torch.nn.Linear(enc.config.hidden_size, 1)
-
-        def forward(self, ids, mask, seg, n):
-            h = self.enc(input_ids=ids, attention_mask=mask).last_hidden_state.float()
-            B, _, D = h.shape
-            w = (seg >= 0).float().unsqueeze(-1)
-            idx = (seg.clamp_min(0) + torch.arange(B, device=ids.device).unsqueeze(1) * n).view(-1)
-            sums = torch.zeros(B * n, D, device=ids.device, dtype=torch.float32).index_add_(0, idx, (h * w).view(-1, D))
-            cnt = torch.zeros(B * n, device=ids.device, dtype=torch.float32).index_add_(0, idx, w.view(-1))
-            return self.head(sums / cnt.clamp_min(1.0).unsqueeze(-1)).view(B, n)
-
-        def forward_packed(self, ids, cand, cnt, cu_seqlens, max_seqlen):
-            h = self.encode_packed(ids, cu_seqlens, max_seqlen)
-            t = h.float() @ self.head.weight[0].float()
-            sums = torch.zeros(len(cnt) + 1, device=ids.device, dtype=torch.float32).index_add_(0, cand, t)
-            return sums[:-1] / cnt + self.head.bias.float()
-
-        def encode_packed(self, ids, cu_seqlens, max_seqlen):
-            enc = self.enc
-            h = enc.embeddings(input_ids=ids)
-            for layer in enc.layers:
-                h = layer(h, cu_seqlens=cu_seqlens, max_seqlen=max_seqlen)[0]
-            return enc.final_norm(h)
-
     return SetModel(encoder)
 
 
-def load_init_set_model(base, base_revision, init_model=None, dev=None):
+def load_init_set_model(
+    base,
+    base_revision,
+    init_model=None,
+    dev=None,
+    attn_implementation=None,
+    compile_model=False,
+):
     """Load `SetModel` + tokenizer from `(base, base_revision)` or warm-start from `init_model`."""
     import torch
 
@@ -931,7 +965,8 @@ def load_init_set_model(base, base_revision, init_model=None, dev=None):
             init_model,
             base_revision=None,
             dtype=torch.float32,
-            attn_implementation="sdpa",
+            attn_implementation=attn_implementation,
+            compile_model=compile_model,
         )
         enc = enc.float()
         model = create_set_model(enc)
@@ -948,7 +983,13 @@ def load_init_set_model(base, base_revision, init_model=None, dev=None):
         model.head.load_state_dict({k: v.float() for k, v in head_sd.items()})
         model.head.float()
     else:
-        enc, tok = load_encoder_and_tokenizer(base, base_revision)
+        enc, tok = load_encoder_and_tokenizer(
+            base,
+            base_revision,
+            dtype=torch.float32,
+            attn_implementation=attn_implementation,
+            compile_model=compile_model,
+        )
         model = create_set_model(enc)
 
     if dev is not None:
@@ -1098,8 +1139,56 @@ def _apply_cleaned_manifest_to_focals(focals, cleaned_manifest_path, has_extra=F
     return kept, quarantined, reasons
 
 
-class Packer:
-    """Packs `[CLS] query [SEP] card_0 [SEP] ... [SEP]` sequences for padded SDPA and FA2 unpadded inference."""
+def _filter_active_rows(rows):
+    active = []
+    for r in rows:
+        cands = r.get("c") or ()
+        if not cands:
+            continue
+        if len(cands) != len(r["y"]):
+            raise ValueError(f"candidate/target length mismatch: {len(cands)} != {len(r['y'])}")
+        if "m" in r:
+            if len(r["m"]) != len(cands):
+                raise ValueError(f"candidate/mask length mismatch: {len(cands)} != {len(r['m'])}")
+            if not any(r["m"]):
+                continue
+        active.append(r)
+    return active
+
+
+def _empty_epoch_plan():
+    empty_i64 = np.empty(0, dtype=np.int64)
+    return SimpleNamespace(
+        st=[], n=empty_i64, first=empty_i64, c=empty_i64, k=empty_i64, length=empty_i64,
+        targets=np.empty(0, dtype=np.float32), mask=np.empty(0, dtype=bool),
+        row_w=np.empty(0, dtype=np.float64), unmasked_cnt=np.empty(0, dtype=np.float64),
+        is_mode1=np.empty(0, dtype=bool), n_rows=0,
+    )
+
+
+def _attach_training_targets(plan, active_rows):
+    n_rows = len(active_rows)
+    total_cands = int(plan.n.sum())
+    plan.targets = np.fromiter((float(v) for r in active_rows for v in r["y"]), dtype=np.float32, count=total_cands)
+    plan.mask = np.fromiter(
+        (bool(mv) for r in active_rows for mv in (r["m"] if "m" in r else itertools.repeat(True, len(r["c"])))),
+        dtype=bool, count=total_cands,
+    )
+    plan.row_w = np.fromiter((float(r.get("w", 1.0)) for r in active_rows), dtype=np.float64, count=n_rows)
+    plan.unmasked_cnt = np.fromiter(
+        (sum(1 for mv in r["m"] if mv) if "m" in r else len(r["c"]) for r in active_rows),
+        dtype=np.float64, count=n_rows,
+    )
+    plan.is_mode1 = np.fromiter(
+        (r.get("mode") == "funder_string" or (r.get("mode") is None and is_bare_mode1_query(r["s"])) for r in active_rows),
+        dtype=bool, count=n_rows,
+    )
+    plan.n_rows = n_rows
+    return plan
+
+
+class TrainPacker(BasePacker):
+    """Training packer with int32 normal/id-dropped card tables and zero-copy epoch-local twin cards."""
 
     def __init__(
         self,
@@ -1110,74 +1199,151 @@ class Packer:
         max_tokens=4992,
         card_id_dropout=0.0,
         seed=1363,
+        string_max_tokens=None,
     ):
-        self.tok = tok
+        super().__init__(
+            tok, record_texts, query_max_tokens=query_max_tokens, card_max_tokens=card_max_tokens,
+            max_tokens=max_tokens, string_max_tokens=string_max_tokens,
+        )
         self.record_texts = record_texts
         self._twin_cache = {}
-        self.slen = query_max_tokens
-        self.card = card_max_tokens
-        self.max_len = max_tokens
         self.card_id_dropout = float(card_id_dropout)
         self.rng = random.Random(seed)
-        self.start = tok.cls_token_id if tok.cls_token_id is not None else tok.bos_token_id
-        self.sep = tok.sep_token_id if tok.sep_token_id is not None else tok.eos_token_id
-        self.pad = tok.pad_token_id if tok.pad_token_id is not None else self.sep
-
-        ids = list(record_texts)
-        self.ctok = {}
+        self.n_cards = len(self.ctok)
+        self.short_id = {}
         self.ctok_id_dropped = {}
-        for s in range(0, len(ids), 8192):
-            part = ids[s:s + 8192]
-            enc = tok(
-                [record_texts[x] for x in part],
-                add_special_tokens=False,
-                truncation=True,
-                max_length=card_max_tokens,
-            )["input_ids"]
-            self.ctok.update(zip(part, enc))
 
-            stripped = [strip_card_identifiers(record_texts[x]) for x in part]
-            enc_drop = tok(
-                stripped,
-                add_special_tokens=False,
-                truncation=True,
-                max_length=card_max_tokens,
-            )["input_ids"]
-            self.ctok_id_dropped.update(zip(part, enc_drop))
+        if self.card_id_dropout > 0.0:
+            self.short_id = {x: short_ror_id(x) for x in self.ctok}
+            ids = list(self.ctok)
+            for s in range(0, len(ids), 8192):
+                part = ids[s:s + 8192]
+                stripped = [strip_card_identifiers(record_texts[x]) for x in part]
+                enc_drop = tok(stripped, add_special_tokens=False, truncation=True, max_length=self.card)["input_ids"]
+                self.ctok_id_dropped.update(zip(part, enc_drop))
 
-        self.rid = {x: j for j, x in enumerate(self.ctok)}
-        self.short_id = {x: short_ror_id(x) for x in self.ctok}
-        self.rlen = np.array([len(t) for t in self.ctok.values()], dtype=np.int64)
-        self.off = np.cumsum(self.rlen) - self.rlen
-        self.flat = np.fromiter(
-            itertools.chain.from_iterable(self.ctok.values()),
-            dtype=np.int64,
-            count=int(self.rlen.sum()),
-        )
+            drop_rlen = np.array([len(self.ctok_id_dropped[x]) for x in ids], dtype=np.int64)
+            drop_flat = np.fromiter(
+                itertools.chain.from_iterable(self.ctok_id_dropped[x] for x in ids),
+                dtype=np.int32, count=int(drop_rlen.sum()),
+            )
+            # Normal cards live at 0..N-1 and stripped cards at N..2N-1 so inference plan()
+            # indexes 0..N-1 untouched while training dropout shifts indices by +N.
+            self.rlen = np.concatenate([self.rlen, drop_rlen])
+            self.off = np.cumsum(self.rlen) - self.rlen
+            self.flat = np.concatenate([self.flat, drop_flat])
 
-    def _tokenize_twin_card(self, twin_cid: str) -> list[int]:
-        cached = self._twin_cache.get(twin_cid)
-        if cached is not None:
-            return cached
+    def _card_tokens(self, p, c, k):
+        extra_flat = getattr(p, "extra_flat", None)
+        if extra_flat is None:
+            return super()._card_tokens(p, c, k)
+        base_cards = p.extra_base
+        is_extra = c >= base_cards
+        if not np.any(is_extra):
+            return self.flat[_ranges(self.off[c], k)]
+        if np.all(is_extra):
+            return extra_flat[_ranges(p.extra_off[c - base_cards], k)]
+        out = np.empty(int(k.sum()), dtype=np.int32)
+        is_extra_tok = np.repeat(is_extra, k)
+        out[~is_extra_tok] = self.flat[_ranges(self.off[c[~is_extra]], k[~is_extra])]
+        out[is_extra_tok] = extra_flat[_ranges(p.extra_off[c[is_extra] - base_cards], k[is_extra])]
+        return out
+
+    def _format_twin_text(self, twin_cid: str) -> str:
         _, rest = twin_cid.split(":", 1)
         base_ror, alt_loc = rest.rsplit(":", 1)
         base_text = strip_card_identifiers(self.record_texts.get(base_ror, ""))
         twin_text = re.sub(r"\s*\|\s*(?:parent|predecessor|successor):.*$", "", base_text)
         if re.search(r"\|\s*loc:\s*[^|]+", twin_text):
-            twin_text = re.sub(r"\|\s*loc:\s*[^|]+?(?=\s*\||$)", f"| loc: {alt_loc}", twin_text, count=1)
-        else:
-            twin_text = f"{twin_text} | loc: {alt_loc}" if twin_text else f"loc: {alt_loc}"
-        toks = self.tok(
-            twin_text,
-            add_special_tokens=False,
-            truncation=True,
-            max_length=self.card,
-        )["input_ids"]
+            return re.sub(r"\|\s*loc:\s*[^|]+?(?=\s*\||$)", f"| loc: {alt_loc}", twin_text, count=1)
+        return f"{twin_text} | loc: {alt_loc}" if twin_text else f"loc: {alt_loc}"
+
+    def _tokenize_twin_card(self, twin_cid: str) -> list[int]:
+        cached = self._twin_cache.get(twin_cid)
+        if cached is not None:
+            return cached
+        toks = self.tok(self._format_twin_text(twin_cid), add_special_tokens=False, truncation=True, max_length=self.card)["input_ids"]
         self._twin_cache[twin_cid] = toks
         return toks
 
+    def plan_epoch(self, rows, rng=None):
+        """Build a packed epoch plan with per-row card-ID dropout and epoch-local `__twin__:` cards."""
+        active_rows = _filter_active_rows(rows)
+        if not active_rows:
+            return _empty_epoch_plan()
+
+        epoch_twins = list(dict.fromkeys(
+            x for r in active_rows for x in r["c"] if isinstance(x, str) and x.startswith("__twin__:")
+        ))
+        uncached_twins = [cid for cid in epoch_twins if cid not in self._twin_cache]
+        if uncached_twins:
+            enc_twins = self.tok(
+                [self._format_twin_text(cid) for cid in uncached_twins],
+                add_special_tokens=False, truncation=True, max_length=self.card,
+            )["input_ids"]
+            self._twin_cache.update(zip(uncached_twins, enc_twins))
+
+        base_cards = len(self.rlen)
+        if epoch_twins:
+            twin_toks = [self._twin_cache[cid] for cid in epoch_twins]
+            twin_rlen = np.array([len(t) for t in twin_toks], dtype=np.int64)
+            twin_off = np.cumsum(twin_rlen) - twin_rlen
+            twin_flat = np.fromiter(
+                itertools.chain.from_iterable(twin_toks), dtype=np.int32, count=int(twin_rlen.sum())
+            )
+            twin_id_map = {cid: base_cards + idx for idx, cid in enumerate(epoch_twins)}
+        else:
+            twin_rlen = twin_off = twin_flat = twin_id_map = None
+
+        unique_q = list(dict.fromkeys(r["s"] for r in active_rows))
+        q_tok_map = {}
+        for s in range(0, len(unique_q), 8192):
+            part = unique_q[s:s + 8192]
+            q_tok_map.update(zip(part, self.tok(part, add_special_tokens=False, truncation=True, max_length=self.slen)["input_ids"]))
+        st = [q_tok_map[r["s"]] for r in active_rows]
+
+        use_rng = self.rng if rng is None else rng
+        n_cards, rid_get, short_id_get, drop_p = self.n_cards, self.rid.__getitem__, self.short_id.__getitem__, self.card_id_dropout
+        n = np.fromiter((len(r["c"]) for r in active_rows), dtype=np.int64, count=len(active_rows))
+        c_list = []
+        for r in active_rows:
+            text = r["s"]
+            drop_ids = drop_p > 0.0 and (use_rng.random() < drop_p)
+            q_lower = text.lower() if drop_ids else ""
+            for x in r["c"]:
+                if twin_id_map is not None and isinstance(x, str) and x.startswith("__twin__:"):
+                    c_list.append(twin_id_map[x])
+                elif drop_ids and short_id_get(x) not in q_lower and x not in text:
+                    c_list.append(rid_get(x) + n_cards)
+                else:
+                    c_list.append(rid_get(x))
+        c = np.array(c_list, dtype=np.int64)
+
+        head = np.fromiter((len(s) + 2 for s in st), dtype=np.int64, count=len(st))
+        per = np.repeat(np.maximum(1, np.minimum(self.card, (self.max_len - head) // np.maximum(n, 1) - 1)), n)
+        if twin_id_map is not None:
+            is_twin = c >= base_cards
+            rlen_c = np.empty(len(c), dtype=np.int64)
+            rlen_c[~is_twin] = self.rlen[c[~is_twin]]
+            rlen_c[is_twin] = twin_rlen[c[is_twin] - base_cards]
+        else:
+            rlen_c = self.rlen[c]
+        k = np.minimum(rlen_c, per)
+        item = np.repeat(np.arange(len(n)), n)
+        length = head + np.bincount(item, weights=k + 1, minlength=len(n)).astype(np.int64)
+        plan = _attach_training_targets(
+            SimpleNamespace(st=st, n=n, first=np.cumsum(n) - n, c=c, k=k, length=length),
+            active_rows,
+        )
+        if twin_id_map is not None:
+            plan.extra_base = base_cards
+            plan.extra_flat = twin_flat
+            plan.extra_off = twin_off
+            plan.extra_rlen = twin_rlen
+        return plan
+
     def estimate_row_lengths(self, rows):
-        """Return approximate packed token lengths for megabatch length-bucketing."""
+        """Return approximate packed token lengths for padded megabatch length-bucketing."""
         if not rows:
             return []
         unique_q = list(dict.fromkeys(r["s"] for r in rows))
@@ -1209,6 +1375,11 @@ class Packer:
     def __call__(self, items, device, training=False):
         import torch
 
+        if not training and not any(
+            isinstance(x, str) and x.startswith("__twin__:") for _, cands in items for x in cands
+        ):
+            return super().__call__(items, device)
+
         n = max(len(c) for _, c in items)
         q_batch = (
             self.tok([t for t, _ in items], add_special_tokens=False, truncation=True, max_length=self.slen)["input_ids"]
@@ -1218,8 +1389,7 @@ class Packer:
         seqs, segs = [], []
         for (text, cands), q_toks in zip(items, q_batch):
             s = [self.start] + q_toks + [self.sep]
-            per = min(self.card, (self.max_len - len(s)) // max(1, len(cands)) - 1)
-            per = max(1, per)
+            per = max(1, min(self.card, (self.max_len - len(s)) // max(1, len(cands)) - 1))
             g = [-1] * len(s)
             drop_ids = training and self.card_id_dropout > 0.0 and (self.rng.random() < self.card_id_dropout)
             q_lower = text.lower() if drop_ids else ""
@@ -1244,188 +1414,8 @@ class Packer:
             seg[i, :len(g)] = torch.tensor(g, dtype=torch.long)
         return ids.to(device), mask.to(device), seg.to(device), n
 
-    def plan(self, items):
-        from types import SimpleNamespace
 
-        st = (
-            self.tok([t for t, _ in items], add_special_tokens=False, truncation=True, max_length=self.slen)["input_ids"]
-            if items
-            else []
-        )
-        n = np.array([len(cs) for _, cs in items], dtype=np.int64)
-        c = np.array([self.rid[x] for _, cs in items for x in cs], dtype=np.int64)
-        head = np.array([len(s) + 2 for s in st], dtype=np.int64)
-        per = np.repeat(np.maximum(1, np.minimum(self.card, (self.max_len - head) // np.maximum(n, 1) - 1)), n)
-        r = self.rlen[c]
-        k = np.minimum(r, per)
-        item = np.repeat(np.arange(len(n)), n)
-        length = head + np.bincount(item, weights=k + 1, minlength=len(n)).astype(np.int64)
-        return SimpleNamespace(st=st, n=n, first=np.cumsum(n) - n, c=c, k=k, length=length)
-
-    def pack(self, p, sel):
-        sel = np.asarray(sel, dtype=np.int64)
-        n = p.n[sel]
-        ci = _ranges(p.first[sel], n)
-        c, k = p.c[ci], p.k[ci]
-        B, C = len(sel), len(c)
-        heads = [[self.start] + p.st[i] + [self.sep] for i in sel]
-        hl = np.array([len(h) for h in heads], dtype=np.int64)
-        is_head = np.zeros(B + C, dtype=bool)
-        is_head[np.arange(B) + np.cumsum(n) - n] = True
-        size = np.empty(B + C, dtype=np.int64)
-        size[is_head], size[~is_head] = hl, k + 1
-        at = np.cumsum(size) - size
-        ids = np.empty(int(size.sum()), dtype=np.int64)
-        ids[_ranges(at[is_head], hl)] = np.fromiter(
-            itertools.chain.from_iterable(heads), dtype=np.int64, count=int(hl.sum())
-        )
-        rec = _ranges(at[~is_head], k)
-        ids[rec] = self.flat[_ranges(self.off[c], k)]
-        ids[at[~is_head] + k] = self.sep
-        cand = np.full(len(ids), C, dtype=np.int64)
-        cand[rec] = np.repeat(np.arange(C), k)
-        length = p.length[sel]
-        cu = np.zeros(B + 1, dtype=np.int32)
-        np.cumsum(length, out=cu[1:])
-        return ids, cand, np.maximum(k, 1).astype(np.float32), cu, int(length.max())
-
-
-def _token_batches(lengths, order, batch_tokens):
-    out, cur, size = [], [], 0
-    for i in order:
-        if cur and size + lengths[i] > batch_tokens:
-            out.append(cur)
-            cur, size = [], 0
-        cur.append(i)
-        size += lengths[i]
-    return out + [cur] if cur else out
-
-
-def score_padded(model, packer, items, device, batch_size=32):
-    import torch
-
-    model.eval()
-    order = sorted(range(len(items)), key=lambda i: len(items[i][1]) * 40 + len(items[i][0]))
-    out = [[] for _ in items]
-    order = [i for i in order if items[i][1]]
-    with torch.no_grad():
-        for s in range(0, len(order), batch_size):
-            idx = order[s:s + batch_size]
-            ids, mask, seg, n = packer([items[i] for i in idx], device, training=False)
-            with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=device.type == "cuda"):
-                z = model(ids, mask, seg, n).float().cpu()
-            for j, i in enumerate(idx):
-                out[i] = [round(v, 4) for v in z[j, :len(items[i][1])].tolist()]
-    return out
-
-
-def score_packed(model, packer, items, device, batch_tokens=65536):
-    import torch
-
-    model.eval()
-    p = packer.plan(items)
-    order = [i for i in np.argsort(-p.length, kind="stable").tolist() if p.n[i]]
-    batches = _token_batches(p.length.tolist(), order, batch_tokens)
-    pin = device.type == "cuda"
-    z = []
-    with torch.no_grad():
-        for sel in batches:
-            ids, cand, cnt, cu, m = packer.pack(p, sel)
-            ids, cand, cnt, cu = (
-                (torch.from_numpy(x).pin_memory() if pin else torch.from_numpy(x)).to(device, non_blocking=True)
-                for x in (ids, cand, cnt, cu)
-            )
-            z.append(model.forward_packed(ids, cand, cnt, cu, m))
-    z_list = torch.cat(z).cpu().tolist() if z else []
-    out = [[] for _ in items]
-    at = 0
-    for i in itertools.chain.from_iterable(batches):
-        out[i] = [round(v, 4) for v in z_list[at:at + p.n[i]]]
-        at += p.n[i]
-    return out
-
-
-def is_bare_mode1_query(query_text: str) -> bool:
-    """Return True when `query_text` is a bare Mode 1 (`funder_string`) query with no contextual sections."""
-    s = str(query_text or "")
-    return not any(
-        tok in s
-        for tok in (" ; scheme:", " ; award:", " ; title:", " ; id:", "[SIBLINGS]", "[WORK]", "[STATEMENT]")
-    )
-
-
-def resolve_query_calibration(cfg: dict, query_text: str, mode: str | None = None) -> tuple[float, float]:
-    """Resolve mode-conditioned `(a, b)` Platt parameters from `cfg`, falling back to global `calibration`."""
-    cal_by_mode = cfg.get("calibration_by_mode")
-    if isinstance(cal_by_mode, dict):
-        is_m1 = (mode == "funder_string") if mode is not None else is_bare_mode1_query(query_text)
-        sub = cal_by_mode.get("mode1" if is_m1 else "contextual")
-        if isinstance(sub, dict) and "a" in sub and "b" in sub:
-            return float(sub["a"]), float(sub["b"])
-    cal = cfg["calibration"]
-    return float(cal["a"]), float(cal["b"])
-
-
-def calibrate_prob(z, a, b):
-    x = a * z + b
-    if x >= 0:
-        return round(1.0 / (1.0 + math.exp(-x)), 6)
-    ex = math.exp(x)
-    return round(ex / (1.0 + ex), 6)
-
-
-class SetMatcher:
-    """Inference wrapper supporting FA2 unpadded packed batches on CUDA with automatic padded SDPA fallback."""
-
-    def __init__(self, path, record_texts, device=None, compile_model=True):
-        import torch
-        from safetensors.torch import load_file
-        from transformers import AutoConfig, AutoTokenizer
-
-        with open(os.path.join(path, "set_model_config.json"), encoding="utf-8") as f:
-            self.cfg = json.load(f)
-        self.device = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
-        cuda = self.device.type == "cuda"
-        conf = AutoConfig.from_pretrained(path)
-        self.packed = cuda and getattr(conf, "model_type", None) == "modernbert" and flash_attn_available()
-        enc, _ = load_encoder_and_tokenizer(
-            path,
-            base_revision=None,
-            dtype=torch.bfloat16 if cuda else torch.float32,
-            attn_implementation="flash_attention_2" if self.packed else None,
-            compile_model=self.packed and compile_model,
-        )
-        self.model = create_set_model(enc)
-        head = load_file(os.path.join(path, "head.safetensors"))
-        self.model.head.load_state_dict({k: v.float() for k, v in head.items()})
-        self.model.to(self.device).eval()
-        c = self.cfg
-        q_max = c.get("query_max_tokens") or c.get("string_max_tokens") or 384
-        self.packer = Packer(
-            AutoTokenizer.from_pretrained(path),
-            record_texts,
-            query_max_tokens=q_max,
-            card_max_tokens=c.get("card_max_tokens") if c.get("card_max_tokens") is not None else 96,
-            max_tokens=c.get("max_tokens") if c.get("max_tokens") is not None else 4992,
-            card_id_dropout=0.0,
-        )
-
-    def scores(self, items, batch_size=32, batch_tokens=65536):
-        if self.packed:
-            return score_packed(self.model, self.packer, items, self.device, batch_tokens)
-        return score_padded(self.model, self.packer, items, self.device, batch_size)
-
-    def probabilities(self, items, batch_size=32, batch_tokens=65536):
-        z = self.scores(items, batch_size, batch_tokens)
-        out = []
-        for (q_text, cands), zz in zip(items, z):
-            a, b = resolve_query_calibration(self.cfg, q_text)
-            out.append([(x, calibrate_prob(v, a, b)) for x, v in zip(cands, zz)])
-        return out
-
-    def predict(self, items, batch_size=32, batch_tokens=65536):
-        t = self.cfg.get("threshold", 0.5)
-        return [[(x, p) for x, p in row if p >= t] for row in self.probabilities(items, batch_size, batch_tokens)]
+Packer = TrainPacker
 
 
 # ---------------------------------------------------------------------------
@@ -1472,6 +1462,174 @@ def build_length_bucketed_batches(rows, packer, batch_size, rng, pool_mult=32):
     return batches
 
 
+def _make_adamw(torch_mod, params, lr, weight_decay, cuda):
+    param_list = list(params)
+    if cuda:
+        try:
+            return torch_mod.optim.AdamW(param_list, lr=lr, weight_decay=weight_decay, fused=True)
+        except (TypeError, RuntimeError):
+            pass
+    return torch_mod.optim.AdamW(param_list, lr=lr, weight_decay=weight_decay)
+
+
+def _optimizer_step(torch_mod, loss, opt, sched, model, scaler):
+    if scaler is not None:
+        scaler.scale(loss).backward()
+        scaler.unscale_(opt)
+        torch_mod.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+        scale_before = scaler.get_scale()
+        scaler.step(opt)
+        scaler.update()
+        if scaler.get_scale() >= scale_before:
+            sched.step()
+    else:
+        loss.backward()
+        torch_mod.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+        opt.step()
+        sched.step()
+
+
+def _plan_packed_epoch(packer, rows, rng):
+    if hasattr(packer, "plan_epoch"):
+        return packer.plan_epoch(rows, rng=rng)
+    active_rows = _filter_active_rows(rows)
+    if not active_rows:
+        return _empty_epoch_plan()
+    return _attach_training_targets(packer.plan([(r["s"], r["c"]) for r in active_rows]), active_rows)
+
+
+def train_packed(
+    model,
+    packer,
+    epoch_builders,
+    epochs,
+    lr,
+    weight_decay=0.01,
+    batch_tokens=40960,
+    rng=None,
+    dev=None,
+    log=None,
+    tag="train",
+    log_every=200,
+    pos_weight=2.0,
+):
+    """Train `model` with unpadded FA2 packed batches and exact weighted/mode-pos_weight BCE."""
+    import torch
+    import torch.nn.functional as F
+
+    if epochs < 1 or batch_tokens < 1:
+        raise ValueError("epochs and batch_tokens must be positive")
+    if rng is None:
+        rng = random.Random(1363)
+    if dev is None:
+        dev = next(model.parameters()).device
+    if log is None:
+        log = lambda msg: print(msg, flush=True)
+
+    epoch_plans = []
+    for ep in range(epochs):
+        rows = epoch_builders(ep) if callable(epoch_builders) else epoch_builders
+        plan = _plan_packed_epoch(packer, rows, rng)
+        if plan.n_rows == 0:
+            epoch_plans.append((plan, [], 1.0))
+            continue
+        order = list(range(plan.n_rows))
+        rng.shuffle(order)
+        batches = _token_batches(plan.length.tolist(), order, batch_tokens)
+        mean_w = max(float(plan.row_w.sum()) / plan.n_rows, 1e-12)
+        epoch_plans.append((plan, batches, mean_w))
+
+    total_steps = sum(len(batches) for _, batches, _ in epoch_plans)
+    if total_steps == 0:
+        raise RuntimeError(f"{tag}: zero training steps!")
+
+    cuda = dev.type == "cuda"
+    amp_dtype = cuda_amp_dtype(dev) if cuda else torch.float32
+    if hasattr(model, "float"):
+        model.float()
+    model.train()
+
+    opt = _make_adamw(torch, model.parameters(), lr=lr, weight_decay=weight_decay, cuda=cuda)
+    warm = max(1, int(0.05 * total_steps))
+    sched = torch.optim.lr_scheduler.LambdaLR(
+        opt, lambda s: min((s + 1) / warm, max(0.0, (total_steps - s) / max(1, total_steps - warm)))
+    )
+    pos_weight_val = float(pos_weight)
+    use_scaler = cuda and amp_dtype == torch.float16
+    scaler = torch.amp.GradScaler("cuda", enabled=True) if use_scaler else None
+
+    t0 = time.time()
+    step = 0
+    last_log_step = 0
+    running = torch.zeros((), device=dev, dtype=torch.float32)
+
+    for ep in range(epochs):
+        plan, batches, mean_w = epoch_plans[ep]
+        epoch_plans[ep] = None
+        log(f"{tag} epoch {ep + 1}/{epochs}: {plan.n_rows:,} rows ({len(batches):,} packed FA2 steps, batch_tokens={batch_tokens:,})")
+        if not batches:
+            plan = batches = None
+            continue
+        row_cw_base = (plan.row_w / mean_w) / np.maximum(plan.unmasked_cnt, 1.0)
+        cand_cw_base = np.repeat(row_cw_base, plan.n)
+        if pos_weight_val != 1.0:
+            row_pw = np.where(plan.is_mode1, 1.0, pos_weight_val).astype(np.float32)
+            cand_pw = np.repeat(row_pw, plan.n)
+        else:
+            cand_pw = None
+
+        for sel in batches:
+            step += 1
+            ids, cand, cnt, cu, longest = packer.pack(plan, sel)
+            sel_arr = np.asarray(sel, dtype=np.int64)
+            ci = _ranges(plan.first[sel_arr], plan.n[sel_arr])
+            # Select unmasked candidates on CPU to avoid GPU boolean-mask sync while keeping
+            # masked candidates present in the cross-encoder context sequence.
+            keep = np.flatnonzero(plan.mask[ci]).astype(np.int64, copy=False)
+            ci_keep = ci[keep]
+            y_keep = plan.targets[ci_keep]
+            cw_keep = (cand_cw_base[ci_keep] / float(len(sel_arr))).astype(np.float32)
+            if cand_pw is not None:
+                arrays = (ids, cand, cnt, cu, y_keep, keep, cw_keep, cand_pw[ci_keep])
+            else:
+                arrays = (ids, cand, cnt, cu, y_keep, keep, cw_keep)
+
+            tensors = packer._to_device(arrays, dev, step)
+            if cand_pw is not None:
+                ids_t, cand_t, cnt_t, cu_t, y_t, idx_t, cw_t, pw_t = tensors
+            else:
+                ids_t, cand_t, cnt_t, cu_t, y_t, idx_t, cw_t = tensors
+                pw_t = None
+
+            opt.zero_grad(set_to_none=True)
+            with torch.autocast(device_type=dev.type, dtype=amp_dtype, enabled=cuda):
+                z = model.forward_packed(ids_t, cand_t, cnt_t, cu_t, longest)
+            z_keep = z.float().index_select(0, idx_t)
+            if pw_t is not None:
+                elem = F.binary_cross_entropy_with_logits(z_keep, y_t, pos_weight=pw_t, reduction="none")
+            else:
+                elem = F.binary_cross_entropy_with_logits(z_keep, y_t, reduction="none")
+            loss = (elem * cw_t).sum()
+
+            _optimizer_step(torch, loss, opt, sched, model, scaler)
+
+            running += loss.detach()
+            if step % log_every == 0 or step == total_steps:
+                el = time.time() - t0
+                mean_loss = float(running.item()) / max(1, step - last_log_step)
+                log(
+                    f"{tag} step {step}/{total_steps} loss {mean_loss:.4f} "
+                    f"lr {sched.get_last_lr()[0]:.2e} {el / step:.3f} s/step "
+                    f"eta {(total_steps - step) * el / step / 60:.1f} min"
+                )
+                running.zero_()
+                last_log_step = step
+        plan = batches = row_cw_base = cand_cw_base = cand_pw = None
+
+    opt.zero_grad(set_to_none=True)
+    return {"steps": total_steps, "seconds": round(time.time() - t0, 2), "packed": True}
+
+
 def train_model_epochs(
     model,
     packer,
@@ -1486,16 +1644,45 @@ def train_model_epochs(
     tag,
     log_every=200,
     pos_weight=2.0,
+    batch_tokens=40960,
+    packed=None,
 ):
-    """Train `model` with megabatch length-bucketed multi-mode batches and global-normalized sample-weighted BCE."""
+    """Train `model` via packed FA2 when available (unless `packed=False`), else padded SDPA."""
     import torch
     import torch.nn.functional as F
+
+    if packed is None:
+        use_packed = (
+            dev.type == "cuda"
+            and flash_attn_available(dev)
+            and _is_fa2_modernbert(model)
+            and hasattr(packer, "pack")
+        )
+    else:
+        use_packed = bool(packed)
+
+    if use_packed:
+        return train_packed(
+            model=model,
+            packer=packer,
+            epoch_builders=epoch_builders,
+            epochs=epochs,
+            lr=lr,
+            weight_decay=weight_decay,
+            batch_tokens=batch_tokens,
+            rng=rng,
+            dev=dev,
+            log=log,
+            tag=tag,
+            log_every=log_every,
+            pos_weight=pos_weight,
+        )
 
     epoch_batches = []
     epoch_mean_weights = []
     epoch_row_counts = []
     for ep in range(epochs):
-        rows = epoch_builders(ep)
+        rows = epoch_builders(ep) if callable(epoch_builders) else epoch_builders
         mean_w = max(sum(float(r["w"]) for r in rows) / max(1, len(rows)), 1e-12)
         batches = build_length_bucketed_batches(rows, packer, batch_size, rng, pool_mult=32)
         epoch_batches.append(batches)
@@ -1506,18 +1693,26 @@ def train_model_epochs(
     if total_steps == 0:
         raise RuntimeError(f"{tag}: zero training steps!")
 
-    opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
+    cuda = dev.type == "cuda"
+    amp_dtype = cuda_amp_dtype(dev) if cuda else torch.float32
+    if hasattr(model, "float"):
+        model.float()
+    model.train()
+
+    opt = _make_adamw(torch, model.parameters(), lr=lr, weight_decay=weight_decay, cuda=cuda)
     warm = max(1, int(0.05 * total_steps))
     sched = torch.optim.lr_scheduler.LambdaLR(
         opt, lambda s: min((s + 1) / warm, max(0.0, (total_steps - s) / max(1, total_steps - warm)))
     )
     pos_weight_val = float(pos_weight)
+    use_scaler = cuda and amp_dtype == torch.float16
+    scaler = torch.amp.GradScaler("cuda", enabled=True) if use_scaler else None
 
-    model.train()
     t0 = time.time()
     step = 0
+    last_log_step = 0
+    running_gpu = torch.zeros((), device=dev, dtype=torch.float32) if cuda else None
     run_loss = 0.0
-    n_log = 0
 
     for ep, (batches, mean_w, n_rows) in enumerate(zip(epoch_batches, epoch_mean_weights, epoch_row_counts)):
         log(f"{tag} epoch {ep + 1}/{epochs}: {n_rows:,} rows ({len(batches):,} length-bucketed steps)")
@@ -1525,7 +1720,7 @@ def train_model_epochs(
             ids, mask, seg, n = packer([(r["s"], r["c"]) for r in batch], dev, training=True)
             y, real, w = _batch_targets(batch, n, dev)
 
-            with torch.autocast(device_type=dev.type, dtype=torch.bfloat16, enabled=dev.type == "cuda"):
+            with torch.autocast(device_type=dev.type, dtype=amp_dtype, enabled=cuda):
                 z = model(ids, mask, seg, n)
 
             z_f = z.float()
@@ -1555,26 +1750,30 @@ def train_model_epochs(
             query_loss = (elem_loss * real_f).sum(dim=1) / real_f.sum(dim=1).clamp_min(1.0)
             loss = (query_loss * (w / mean_w)).mean()
 
-            loss.backward()
-            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-            opt.step()
-            sched.step()
+            _optimizer_step(torch, loss, opt, sched, model, scaler)
             opt.zero_grad(set_to_none=True)
 
-            run_loss += float(loss.item())
-            n_log += 1
+            if running_gpu is not None:
+                running_gpu += loss.detach()
+            else:
+                run_loss += float(loss.item())
             step += 1
             if step % log_every == 0 or step == total_steps:
                 el = time.time() - t0
+                n_window = max(1, step - last_log_step)
+                mean_loss = float(running_gpu.item()) / n_window if running_gpu is not None else run_loss / n_window
                 log(
-                    f"{tag} step {step}/{total_steps} loss {run_loss / max(1, n_log):.4f} "
+                    f"{tag} step {step}/{total_steps} loss {mean_loss:.4f} "
                     f"lr {sched.get_last_lr()[0]:.2e} {el / step:.3f} s/step "
                     f"eta {(total_steps - step) * el / step / 60:.1f} min"
                 )
-                run_loss = 0.0
-                n_log = 0
+                if running_gpu is not None:
+                    running_gpu.zero_()
+                else:
+                    run_loss = 0.0
+                last_log_step = step
 
-    return {"steps": total_steps, "seconds": round(time.time() - t0, 2)}
+    return {"steps": total_steps, "seconds": round(time.time() - t0, 2), "packed": False}
 
 
 def save_stage2_model(
@@ -1622,19 +1821,9 @@ def save_stage2_model(
 
 def score_oof_rows(model, packer, oof_items, dev, batch_size=32, batch_tokens=65536):
     """Score OOF items using FA2 packed execution if available on CUDA, else padded SDPA."""
-    import torch
-
-    use_packed = (
-        dev.type == "cuda"
-        and getattr(model.enc.config, "model_type", None) == "modernbert"
-        and flash_attn_available()
-    )
+    use_packed = dev.type == "cuda" and _is_fa2_modernbert(model) and flash_attn_available(dev)
     if use_packed:
-        if getattr(model.enc.config, "_attn_implementation", None) == "flash_attention_2":
-            model.enc.to(torch.bfloat16)
-            out = score_packed(model, packer, oof_items, dev, batch_tokens=batch_tokens)
-            model.enc.float()
-            return out
+        return score_packed(model, packer, oof_items, dev, batch_tokens=batch_tokens)
     return score_padded(model, packer, oof_items, dev, batch_size=batch_size)
 
 
@@ -2036,14 +2225,25 @@ def cmd_train_fold(args):
 
     mentions_fn = build_mention_tester(ror_by_id) if args.mask_mentions else None
     card_id_dropout = args.card_id_dropout if args.mask_mentions else 0.0
+    init_model = getattr(args, "init_model", None)
+    use_packed = _should_use_packed_training(
+        init_model or args.base,
+        None if init_model else args.base_revision,
+        dev,
+        no_packed=getattr(args, "no_packed", False),
+    )
+    batch_tokens = int(getattr(args, "batch_tokens", 40960))
+    log(f"fold {fold}: packed={use_packed}, batch_tokens={batch_tokens}")
 
     model, tok = load_init_set_model(
         args.base,
         args.base_revision,
-        init_model=getattr(args, "init_model", None),
+        init_model=init_model,
         dev=dev,
+        attn_implementation="flash_attention_2" if use_packed else None,
+        compile_model=False,
     )
-    packer = Packer(
+    packer = TrainPacker(
         tok,
         card_texts,
         query_max_tokens=args.query_max_tokens,
@@ -2082,6 +2282,8 @@ def cmd_train_fold(args):
         tag=f"fold_{fold}",
         log_every=args.log_every,
         pos_weight=pos_weight,
+        batch_tokens=batch_tokens,
+        packed=use_packed,
     )
 
     save_stage2_model(
@@ -2131,25 +2333,32 @@ def cmd_train_fold(args):
                 "missed_gold": int(missed_gold),
             })
 
-    if dev.type == "cuda" and flash_attn_available():
+    if (
+        not getattr(args, "no_packed", False)
+        and dev.type == "cuda"
+        and flash_attn_available(dev)
+        and getattr(model.enc.config, "model_type", None) == "modernbert"
+        and not _is_fa2_encoder(model)
+    ):
         del model
         torch.cuda.empty_cache()
-        matcher = SetMatcher(model_dir, card_texts, device=args.device, compile_model=False)
-        oof_logits = matcher.scores(oof_items, batch_size=max(args.batch_size, 32))
+        matcher = SetMatcher(model_dir, card_texts, device=args.device, compile=False)
+        oof_logits = matcher.scores(
+            oof_items, batch_size=max(args.batch_size, 32), batch_tokens=batch_tokens
+        )
         del matcher
     else:
-        oof_logits = score_oof_rows(model, packer, oof_items, dev, batch_size=max(args.batch_size, 32))
+        oof_logits = score_oof_rows(
+            model, packer, oof_items, dev, batch_size=max(args.batch_size, 32), batch_tokens=batch_tokens
+        )
 
     for meta, z in zip(oof_meta, oof_logits):
         meta["logits"] = [float(v) for v in z]
 
     import pyarrow as pa
-    import pyarrow.parquet as pq
 
     table = pa.Table.from_pylist(oof_meta)
-    tmp_pq = oof_parquet_path + ".tmp"
-    pq.write_table(table, tmp_pq, compression="snappy")
-    os.replace(tmp_pq, oof_parquet_path)
+    _atomic_write_parquet(oof_parquet_path, table, compression="snappy")
 
     done_payload = {
         "fold": fold,
@@ -2161,10 +2370,7 @@ def cmd_train_fold(args):
         "train_stats": train_stats,
         "elapsed_seconds": round(time.time() - t0, 2),
     }
-    tmp_done = done_path + ".tmp"
-    with open(tmp_done, "w", encoding="utf-8") as f:
-        json.dump(done_payload, f, indent=2)
-    os.replace(tmp_done, done_path)
+    _atomic_write_json(done_path, done_payload)
     log(f"Fold {fold} complete in {done_payload['elapsed_seconds']}s; wrote {oof_parquet_path}")
     logf.close()
 
@@ -2853,13 +3059,22 @@ def cmd_train_final(args):
     init_model = getattr(args, "init_model", None)
     pos_weight = float(getattr(args, "pos_weight", 2.0))
     augment = bool(getattr(args, "augment", True))
+    use_packed = _should_use_packed_training(
+        init_model or args.base,
+        None if init_model else args.base_revision,
+        dev,
+        no_packed=getattr(args, "no_packed", False),
+    )
+    batch_tokens = int(getattr(args, "batch_tokens", 40960))
     model, tok = load_init_set_model(
         args.base,
         args.base_revision,
         init_model=init_model,
         dev=dev,
+        attn_implementation="flash_attention_2" if use_packed else None,
+        compile_model=False,
     )
-    packer = Packer(
+    packer = TrainPacker(
         tok,
         card_texts,
         query_max_tokens=args.query_max_tokens,
@@ -2872,7 +3087,8 @@ def cmd_train_final(args):
     log(
         f"train_final: {len(cleaned_focals):,} cleaned focal assertions (excluded {len(quarantined):,} quarantined), "
         f"Platt a={platt['a']}, b={platt['b']}, mask_mentions={args.mask_mentions}, pos_weight={pos_weight}, "
-        f"augment={augment}, has_extra={has_extra}, init_model={init_model}"
+        f"augment={augment}, has_extra={has_extra}, init_model={init_model}, "
+        f"packed={use_packed}, batch_tokens={batch_tokens}"
     )
 
     def build_epoch_rows(epoch_idx):
@@ -2904,6 +3120,8 @@ def cmd_train_final(args):
         tag="final",
         log_every=args.log_every,
         pos_weight=pos_weight,
+        batch_tokens=batch_tokens,
+        packed=use_packed,
     )
 
     save_stage2_model(
@@ -2935,10 +3153,7 @@ def cmd_train_final(args):
         "train_stats": train_stats,
         "elapsed_seconds": round(time.time() - t0, 2),
     }
-    tmp_done = done_path + ".tmp"
-    with open(tmp_done, "w", encoding="utf-8") as f:
-        json.dump(done_payload, f, indent=2)
-    os.replace(tmp_done, done_path)
+    _atomic_write_json(done_path, done_payload)
     log(f"Final model saved to {final_dir} in {done_payload['elapsed_seconds']}s.")
     logf.close()
 
@@ -2991,14 +3206,29 @@ def cmd_pretrain_stage2a(args):
 
         init_model = getattr(args, "init_model", None)
         pos_weight = float(getattr(args, "pos_weight", 1.0))
+        use_packed = _should_use_packed_training(
+            init_model or args.base,
+            None if init_model else args.base_revision,
+            dev,
+            no_packed=getattr(args, "no_packed", False),
+        )
+        batch_tokens = int(getattr(args, "batch_tokens", 40960))
         log(
             f"pretrain_stage2a: loaded {len(pretrain_rows):,} rows from {args.pretrain_rows} "
-            f"(init_model={init_model}, pos_weight={pos_weight}, "
+            f"(init_model={init_model}, pos_weight={pos_weight}, packed={use_packed}, "
+            f"batch_tokens={batch_tokens}, "
             f"sources={row_stats['source_counts']}, weight_sums={row_stats['weight_sum_by_source']})"
         )
 
-        model, tok = load_init_set_model(args.base, args.base_revision, init_model=init_model, dev=dev)
-        packer = Packer(
+        model, tok = load_init_set_model(
+            args.base,
+            args.base_revision,
+            init_model=init_model,
+            dev=dev,
+            attn_implementation="flash_attention_2" if use_packed else None,
+            compile_model=False,
+        )
+        packer = TrainPacker(
             tok,
             card_texts,
             query_max_tokens=args.query_max_tokens,
@@ -3022,6 +3252,8 @@ def cmd_pretrain_stage2a(args):
             tag="stage2a",
             log_every=args.log_every,
             pos_weight=pos_weight,
+            batch_tokens=batch_tokens,
+            packed=use_packed,
         )
 
         save_stage2_model(
@@ -3055,10 +3287,7 @@ def cmd_pretrain_stage2a(args):
             "model_dir": stage2a_model_dir,
             "elapsed_seconds": round(time.time() - t0, 2),
         }
-        tmp_summary = summary_path + ".tmp"
-        with open(tmp_summary, "w", encoding="utf-8") as f:
-            json.dump(summary, f, indent=2)
-        os.replace(tmp_summary, summary_path)
+        _atomic_write_json(summary_path, summary)
         log(f"Stage 2A pretraining complete in {summary['elapsed_seconds']}s; saved {stage2a_model_dir}")
     finally:
         logf.close()
@@ -3077,6 +3306,8 @@ def _add_train_args(p, root_default):
     p.add_argument("--init-model", default=None)
     p.add_argument("--epochs", type=int, default=3)
     p.add_argument("--batch-size", type=int, default=16)
+    p.add_argument("--batch-tokens", type=int, default=40960)
+    p.add_argument("--no-packed", action="store_true")
     p.add_argument("--lr", type=float, default=1.5e-5)
     p.add_argument("--weight-decay", type=float, default=0.01)
     p.add_argument("--pos-weight", type=float, default=2.0)
@@ -3109,6 +3340,8 @@ def build_parser():
     p_2a.add_argument("--init-model", default=None)
     p_2a.add_argument("--epochs", type=int, default=1)
     p_2a.add_argument("--batch-size", type=int, default=16)
+    p_2a.add_argument("--batch-tokens", type=int, default=40960)
+    p_2a.add_argument("--no-packed", action="store_true")
     p_2a.add_argument("--lr", type=float, default=2e-5)
     p_2a.add_argument("--weight-decay", type=float, default=0.01)
     p_2a.add_argument("--pos-weight", type=float, default=1.0)

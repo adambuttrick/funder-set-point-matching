@@ -817,10 +817,11 @@ class TestHubLoaderAndPublisher(unittest.TestCase):
                         self.assertAlmostEqual(gp, rp, places=6)
 
     def test_docs_inference_prose_clean(self) -> None:
-        doc_path = os.path.join(ROOT_DIR, "docs", "inference.md")
-        with open(doc_path, encoding="utf-8") as f:
-            doc_text = f.read()
-        phm.validate_readme_prose(doc_text, "docs/inference.md")
+        for rel_path in ("docs/inference.md", "docs/jobs.md"):
+            doc_path = os.path.join(ROOT_DIR, *rel_path.split("/"))
+            with open(doc_path, encoding="utf-8") as f:
+                doc_text = f.read()
+            phm.validate_readme_prose(doc_text, rel_path)
 
     def test_shuffle_seed_parity_and_error_cleanup(self) -> None:
         import threading

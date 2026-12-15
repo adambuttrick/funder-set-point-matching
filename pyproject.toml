@@ -23,7 +23,10 @@ dependencies = [
 # Packed set-model batches with flash-attention 2 on a CUDA GPU: the prebuilt wheel for torch 2.6, CUDA 12,
 # Python 3.12 on Linux x86_64. Install with uv sync --extra gpu. (The cxx11abiFALSE wheels of flash-attn 2.8 need
 # the C++11 ABI, which the torch 2.6 wheels on PyPI do not have.)
-gpu = ["flash-attn ; sys_platform == 'linux' and platform_machine == 'x86_64' and python_version == '3.12'"]
+gpu = [
+    "flash-attn ; sys_platform == 'linux' and platform_machine == 'x86_64' and python_version == '3.12'",
+    "orjson",
+]
 
 [dependency-groups]
 dev = ["pytest"]
